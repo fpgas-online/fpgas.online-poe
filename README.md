@@ -166,8 +166,13 @@ fpgas-switch-setup --config FILE --switch N [--apply] [--community STR] [--host 
 - `--host HOST` -- override the config's `mgmt_host` for this run
 
 Check mode (the default) prints each pending action and never writes to the
-switch. Only VLANs 2101-2348 and the owned ports' VLAN 1 membership are ever
-touched.
+switch. VLANs are created and deleted only in 2101-2348. A board (access) port
+is made an untagged member of its own VLAN and removed from every other VLAN,
+whatever its ID, tagged or untagged. Trunk and uplink ports' memberships in
+VLANs outside 2101-2348 are never touched.
+
+After `--apply` the switch is read back; if it still differs from the plan the
+remaining actions are printed and the run fails.
 
 **Exit codes:**
 
@@ -176,6 +181,7 @@ touched.
 | `0` | In sync (check mode, nothing pending) or applied cleanly |
 | `2` | Drift found in check mode (nothing was written) -- pairs with Ansible's `changed_when: rc == 2` |
 | `1` | Error (bad config, missing community, etc.) |
+| `3` | Applied, but the switch read back afterwards still differs from the plan |
 
 Example, against a local `ngsw serve` mock:
 
