@@ -1,8 +1,10 @@
 """fpgas-switch-setup: converge Netgear switch VLAN config for fpgas.online.
 
 Check mode (default) prints the pending actions and exits 2 if there are
-any; --apply executes them. Only VLANs 2101-2348 and the owned ports'
-VLAN 1 membership are ever written (see plan.diff).
+any; --apply executes them, reads the switch back, and exits 3 if it
+still differs from the plan. VLANs are created and deleted only in
+2101-2348; board ports are also removed from every VLAN but their own,
+whatever its ID (see plan.diff).
 """
 
 import argparse
@@ -12,7 +14,7 @@ import sys
 import yaml
 from netgear_switch import SyncSwitch, get_model
 
-from .apply import converge
+from .apply import NotConverged, converge
 from .plan import SwitchSpec
 
 
@@ -50,7 +52,13 @@ def main() -> int:
     sw = SyncSwitch(get_model(spec.model), args.host or spec.mgmt_host,
                     snmp_community=args.community,
                     snmp_write_community=args.community)
-    actions = converge(sw, specs, args.switch, apply=args.apply)
+    try:
+        actions = converge(sw, specs, args.switch, apply=args.apply)
+    except NotConverged as exc:
+        for act in exc.remaining:
+            print(" ".join(str(a) for a in act))
+        print(exc, file=sys.stderr)
+        return 3
     for act in actions:
         print(" ".join(str(a) for a in act))
     if actions and not args.apply:
