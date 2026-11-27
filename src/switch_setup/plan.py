@@ -9,6 +9,10 @@ from dataclasses import dataclass
 from netgear_switch.models import VLANInfo, VlanMode
 
 OWN_RANGE = range(2101, 2349)  # the only VLAN IDs this tool may create/delete
+# Besides those VLANs, the tool owns every board (access) port's membership in
+# EVERY VLAN: a board port is an untagged member of its own VLAN and of nothing
+# else (fpgas.online-poe #16, #18). Trunk and uplink ports' memberships in
+# VLANs outside OWN_RANGE are never written.
 
 
 def vlan_id(s: int, p: int) -> int:
@@ -40,7 +44,7 @@ class DesiredState:
     untagged: dict[int, int]          # access port -> its vlan
     tagged: dict[int, frozenset[int]]  # trunk port -> vlan set
     pvids: dict[int, int]
-    vlan1_excluded: frozenset[int]     # access ports removed from VLAN 1
+    board_ports: frozenset[int]        # access ports: in their own VLAN only
 
 
 def desired_state(specs: list[SwitchSpec], index: int) -> DesiredState:
@@ -63,11 +67,27 @@ def desired_state(specs: list[SwitchSpec], index: int) -> DesiredState:
         untagged={p: vlan_id(index, p) for p in range(1, spec.access_ports + 1)},
         tagged=tagged,
         pvids={p: vlan_id(index, p) for p in range(1, spec.access_ports + 1)},
-        vlan1_excluded=frozenset(range(1, spec.access_ports + 1)),
+        board_ports=frozenset(range(1, spec.access_ports + 1)),
     )
 
 
 Action = tuple
+
+
+def foreign_memberships(current_vlans: list[VLANInfo],
+                        desired: DesiredState) -> dict[int, list[int]]:
+    """Board port -> the VLANs it is a member of besides its own, sorted.
+
+    Membership is the egress set (member_ports), tagged or untagged. The
+    untagged bitmap alone is not membership: gsm7252ps defaults it to all
+    ports on every VLAN while the egress bitmap is empty.
+    """
+    found: dict[int, list[int]] = {}
+    for vlan in sorted(current_vlans, key=lambda v: v.vlan_id):
+        for port in sorted(desired.board_ports & vlan.member_ports):
+            if vlan.vlan_id != desired.untagged[port]:
+                found.setdefault(port, []).append(vlan.vlan_id)
+    return found
 
 
 def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
@@ -77,17 +97,20 @@ def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
     2. trunk tagged memberships (path to gateway exists first)
     3. access untagged memberships
     4. access PVIDs (port must already be a member)
-    5. access-port VLAN 1 exclusions (only after PVID moved off 1)
+    5. access ports leave every VLAN but their own, whatever its ID and
+       whether tagged or untagged (only after the PVID has moved to the
+       port's own VLAN, so no port is left with a PVID it is not in)
     6. delete stale VLANs in OWN_RANGE
-    Only VLANs in OWN_RANGE (plus owned ports' VLAN 1 membership) are
-    ever written; everything else on the switch is invisible to us.
+    VLANs are created and deleted only in OWN_RANGE. Outside it, the only
+    writes are step 5's removals of board ports; trunk and uplink ports'
+    memberships there are invisible to us.
     """
     by_id = {v.vlan_id: v for v in current_vlans}
     creates: list[Action] = []
     trunk: list[Action] = []
     access: list[Action] = []
     pvids: list[Action] = []
-    vlan1: list[Action] = []
+    leave: list[Action] = []
     deletes: list[Action] = []
 
     for vid, name in sorted(desired.vlans.items()):
@@ -116,13 +139,13 @@ def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
         if current_pvids.get(port) != vid:
             pvids.append(("pvid", port, vid))
 
-    v1 = by_id.get(1)
-    for port in sorted(desired.vlan1_excluded):
-        if v1 is not None and port in v1.member_ports:
-            vlan1.append(("membership", 1, port, VlanMode.EXCLUDED))
+    foreign = foreign_memberships(current_vlans, desired)
+    for vid, port in sorted((vid, port) for port, vids in foreign.items()
+                            for vid in vids):
+        leave.append(("membership", vid, port, VlanMode.EXCLUDED))
 
     for vid in sorted(by_id):
         if vid in OWN_RANGE and vid not in desired.vlans:
             deletes.append(("delete_vlan", vid))
 
-    return creates + trunk + access + pvids + vlan1 + deletes
+    return creates + trunk + access + pvids + leave + deletes
