@@ -41,6 +41,17 @@ OPER_DOWN = 2
 DOWN_POLLS_BEFORE_RECONCILE = 2
 # After a failed release a port waits 1, 2, 4 ... polls, at most this many, before the next try.
 MAX_BACKOFF_POLLS = 60
+# A switch (or all of them) that stays unread is logged again this often, in seconds, with how long it has lasted.
+OUTAGE_LOG_SECONDS = 300
+
+
+def duration(seconds):
+    """'0 s', '40 s', '5 min', '1 h 5 min 3 s': a length of time for a log line."""
+    seconds = int(seconds)
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    parts = [f"{n} {unit}" for n, unit in ((h, "h"), (m, "min"), (s, "s")) if n]
+    return " ".join(parts) or "0 s"
 
 
 class PollError(Exception):
@@ -115,6 +126,14 @@ class Lease:
 
 
 @dataclass
+class Outage:
+    """A switch (or every switch) that is not being read: since when, and when it was last logged."""
+
+    since: float
+    logged: float
+
+
+@dataclass
 class PortWatch:
     """What the poller remembers about one port between polls."""
 
@@ -153,7 +172,7 @@ class Poller:
     known: dict = field(default_factory=dict)
     known_change: dict = field(default_factory=dict)
     watch: dict = field(default_factory=dict)
-    silent: set = field(default_factory=set)
+    outages: dict = field(default_factory=dict)
     polls: int = 0
     tables_failing: bool = False
     totals: dict = field(default_factory=lambda: {"changes": 0, "releases": 0, "failed": 0, "unread": 0})
@@ -164,23 +183,31 @@ class Poller:
         now = self.clock()
         at = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
         seen = []
+        read_any = False
         check = []  # (spec, port, since, cause): release when the port holds a lease granted before `since`
         for spec in self.specs:
-            current = self._read(spec)
+            current = self._read(spec, now)
             if current is None:
                 continue
-            found = self._changes(spec, self.last.get(spec.index), current, at)
+            read_any = True
+            found, updates = self._changes(spec, self.last.get(spec.index), current, at)
             previous_read_at = self.read_at.get(spec.index)
-            self.last[spec.index], self.read_at[spec.index] = current, now
             for change in found:
+                # a change is stored as known only once its publish returned: if that raises, the next poll finds
+                # it again, and the changes before it (stored) are not found again
+                self.publish(change.record())
                 self.totals["changes"] += 1
                 seen.append(change)
-                self.publish(change.record())
+                key = (spec.index, change.port)
+                self.known[key], self.known_change[key] = updates.pop(key)
                 if change.link == "down":
                     self._release(spec, change.port, "link-down")
                 elif change.link == "bounced":
                     # the flap was after the last reading: a lease granted since is the board's new one, kept
                     check.append((spec, change.port, previous_read_at, "link-down"))
+            for key, (state, last_change) in updates.items():
+                self.known[key], self.known_change[key] = state, last_change
+            self.last[spec.index], self.read_at[spec.index] = current, now
             for p in board_ports(spec):
                 w = self.watch.setdefault((spec.index, p), PortWatch())
                 if link(current.oper[p]) == "down":
@@ -191,14 +218,17 @@ class Poller:
                         check.append((spec, p, w.down_since, "down-port"))
                 else:
                     w.down_polls, w.down_since = 0, None
+        self._all_unread(read_any, now)
         if check:
             self._reconcile(check, now)
         return seen
 
     def _changes(self, spec, previous, current, at):
-        """The port changes this reading shows. Nothing on the first reading of a switch, and nothing across a
+        """(the port changes this reading shows, {(switch, port): (state, ifLastChange)} to store as known once each
+        change is published; nothing is stored here). Nothing on the first reading of a switch, and nothing across a
         switch reboot (sysUpTime went backwards): both are a new baseline. A reboot cut every board's power, but
         each board's lease is then its own again as it boots, and a port left down is caught by the reconciliation."""
+        updates = {}
         rebooted = previous is not None and current.uptime < previous.uptime
         out = []
         for p in board_ports(spec):
@@ -207,7 +237,7 @@ class Poller:
                 continue
             key = (spec.index, p)
             before, before_change = self.known.get(key), self.known_change.get(key)
-            self.known[key], self.known_change[key] = now, current.last_change[p]
+            updates[key] = (now, current.last_change[p])
             if previous is None or rebooted or before is None:
                 continue
             if before != now:
@@ -215,22 +245,54 @@ class Poller:
             elif current.last_change[p] != before_change:
                 # the same state as the last known reading, but the port changed since: it flapped
                 out.append(Change(spec.index, p, hostname(spec.index, p), "bounced", at))
-        return out
+        return out, updates
 
-    def _read(self, spec):
+    def _outage_due(self, key, now):
+        """How long `key` has been away if this poll is to log it (at its start, then every OUTAGE_LOG_SECONDS),
+        else None."""
+        outage = self.outages.get(key)
+        if outage is None:
+            self.outages[key] = Outage(now, now)
+            return 0.0
+        if now - outage.logged >= OUTAGE_LOG_SECONDS:
+            outage.logged = now
+            return now - outage.since
+        return None
+
+    def _outage_over(self, key, now):
+        """How long `key` was away, or None if it was not."""
+        outage = self.outages.pop(key, None)
+        return None if outage is None else now - outage.since
+
+    def _read(self, spec, now):
         try:
             current = parse_read(spec, self.read(spec))
         except Exception as exc:  # any failure: no reading of this switch for this poll
             self.totals["unread"] += 1
-            if spec.index not in self.silent:
-                self.silent.add(spec.index)
-                log.warning("switch %s: no complete reading (%s); its ports are left as they were",
-                            spec.index, type(exc).__name__)
+            length = self._outage_due(spec.index, now)
+            if length is not None:
+                # only our own errors give their text: a library's can carry the command line, and the community
+                reason = f"{type(exc).__name__}: {exc}" if isinstance(exc, PollError) else type(exc).__name__
+                log.warning("switch %s: %s (%s); its ports are left as they were", spec.index,
+                            "no complete reading" if length == 0 else f"still no complete reading for {duration(length)}",
+                            reason)
             return None
-        if spec.index in self.silent:
-            self.silent.discard(spec.index)
-            log.info("switch %s: answering again", spec.index)
+        length = self._outage_over(spec.index, now)
+        if length is not None:
+            log.info("switch %s: answering again after %s", spec.index, duration(length))
         return current
+
+    def _all_unread(self, read_any, now):
+        """No switch read in this poll is an error, logged in the same rhythm as one switch's outage."""
+        if not read_any and self.specs:
+            length = self._outage_due("all", now)
+            if length is not None:
+                log.error("no switch has been read for %s; none of the %d gave a complete reading",
+                          duration(length), len(self.specs))
+            return
+        length = self._outage_over("all", now)
+        if length is not None:
+            log.info("switches read again; none was read for %s", duration(length))
 
     def _reconcile(self, check, now):
         try:

@@ -1,16 +1,20 @@
 """snmp_switch.poller: link changes, bounces, and which leases it releases, from scripted SNMP answers."""
 
+import logging
+
 import pytest
 from netgear_switch.protocols.snmp.client import SnmpRow
 
 from snmp_switch.poller import (
     IF_LAST_CHANGE,
     IF_OPER_STATUS,
+    OUTAGE_LOG_SECONDS,
     SYS_UPTIME,
     Lease,
     Poller,
     PollError,
     board_ports,
+    duration,
     parse_read,
     request_oids,
 )
@@ -312,3 +316,104 @@ def test_a_reboot_keeps_the_known_state_so_a_port_still_down_after_it_is_no_chan
     s.poll(rows(SPEC, 500, {3: 2}, {3: 400}))  # rebooted: a new baseline
     assert s.poll(rows(SPEC, 700, {3: 2}, {3: 400})) == []
     assert s.poll(rows(SPEC, 900, {}, {3: 850})) == [(2, 3, "up")]
+
+
+# --- a switch or all switches that stay away are logged again and again, and once at the end ---
+
+def messages(caplog, level=None):
+    return [r.getMessage() for r in caplog.records if level is None or r.levelno == level]
+
+
+def test_a_switch_that_stays_away_is_logged_at_the_start_every_interval_and_at_the_end(caplog):
+    caplog.set_level(logging.INFO)
+    s = Script(specs=(SPEC, OTHER))
+    s.poll(rows(SPEC, 100, {}), rows(OTHER, 100, {}))
+    step = OUTAGE_LOG_SECONDS / 3
+    for _ in range(7):  # polls `step` seconds apart: logged at the 1st, 4th and 7th, 0, 1 and 2 intervals in
+        s.poll(TimeoutError("no answer"), rows(OTHER, 100, {}), seconds=step)
+    away = [m for m in messages(caplog, logging.WARNING) if m.startswith("switch 2")]
+    assert len(away) == 3
+    assert "TimeoutError" in away[0] and "no complete reading" in away[0]
+    assert f"for {duration(OUTAGE_LOG_SECONDS)}" in away[1] and "TimeoutError" in away[1]
+    assert f"for {duration(2 * OUTAGE_LOG_SECONDS)}" in away[2]
+    s.poll(rows(SPEC, 900, {}), rows(OTHER, 100, {}), seconds=step)
+    ended = [m for m in messages(caplog, logging.INFO) if m.startswith("switch 2")]
+    assert ended == [f"switch 2: answering again after {duration(7 * step)}"]
+    assert not [m for m in messages(caplog) if m.startswith("switch 1")]
+
+
+def test_the_reason_is_the_type_and_for_our_own_errors_the_text_but_never_a_foreign_text(caplog):
+    class SnmpError(Exception):
+        pass
+
+    s = Script()
+    s.poll(rows(SPEC, 100, {}))
+    s.poll(SnmpError("snmpget -c hunter2 failed"))
+    s.poll(rows(SPEC, 300, {}, drop=(1,)), seconds=OUTAGE_LOG_SECONDS)
+    text = caplog.text
+    assert "SnmpError" in text and "hunter2" not in text
+    assert "PollError" in text and "values missing" in text
+
+
+def test_no_switch_read_at_all_is_an_error_in_the_same_rhythm_and_its_end_is_logged(caplog):
+    caplog.set_level(logging.INFO)
+    s = Script(specs=(SPEC, OTHER))
+    s.poll(rows(SPEC, 100, {}), rows(OTHER, 100, {}))
+    half = OUTAGE_LOG_SECONDS / 2
+    for _ in range(5):  # logged at 0, 1 and 2 intervals in
+        s.poll(TimeoutError("a"), TimeoutError("b"), seconds=half)
+    errors = messages(caplog, logging.ERROR)
+    assert len(errors) == 3 and all(m.startswith("no switch has been read for") for m in errors)
+    assert [m.split(" for ")[1].split(";")[0] for m in errors] == [
+        duration(0), duration(OUTAGE_LOG_SECONDS), duration(2 * OUTAGE_LOG_SECONDS)]
+    s.poll(rows(SPEC, 900, {}), TimeoutError("b"), seconds=half)
+    ended = [m for m in messages(caplog, logging.INFO) if m.startswith("switches read again")]
+    assert ended == [f"switches read again; none was read for {duration(5 * half)}"]
+
+
+def test_one_switch_read_is_not_a_total_outage(caplog):
+    s = Script(specs=(SPEC, OTHER))
+    for _ in range(3):
+        s.poll(TimeoutError("a"), rows(OTHER, 100, {}), seconds=OUTAGE_LOG_SECONDS)
+    assert not messages(caplog, logging.ERROR)
+
+
+def test_the_switch_that_stays_away_is_not_cleared_by_the_other_one_answering(caplog):
+    s = Script(specs=(SPEC, OTHER))
+    for _ in range(2):
+        s.poll(TimeoutError("a"), rows(OTHER, 100, {}), seconds=OUTAGE_LOG_SECONDS / 2)
+    assert len([m for m in messages(caplog, logging.WARNING) if m.startswith("switch 2")]) == 1
+
+
+# --- nothing is lost, and nothing is published twice, when publish fails ---
+
+def test_a_change_whose_publish_raised_is_reported_again_and_the_ones_before_it_are_not():
+    s = Script()
+    s.poll(rows(SPEC, 100, {}))
+    sent = []
+
+    def publish(record):
+        if record["port"] == 4 and not sent.count("failed"):
+            sent.append("failed")
+            raise ConnectionError("broker")
+        sent.append(record["port"])
+
+    s.poller.publish = publish
+    with pytest.raises(ConnectionError):
+        s.poll(rows(SPEC, 300, {3: 2, 4: 2, 5: 2}, {3: 250, 4: 250, 5: 250}))
+    assert sent == [3, "failed"]
+    # the same reading again: ports 4 and 5 are still unreported, port 3 is not reported a second time
+    assert s.poll(rows(SPEC, 500, {3: 2, 4: 2, 5: 2}, {3: 250, 4: 250, 5: 250})) == [(2, 4, "down"), (2, 5, "down")]
+    assert sent == [3, "failed", 4, 5]
+    assert s.released == [(2, 3, "link-down"), (2, 4, "link-down"), (2, 5, "link-down")]
+
+
+def test_a_publish_that_raised_does_not_hide_a_bounce_on_the_next_reading():
+    s = Script()
+    s.poll(rows(SPEC, 100, {}, {3: 50}))
+    s.poller.publish = lambda record: (_ for _ in ()).throw(ConnectionError("broker"))
+    with pytest.raises(ConnectionError):
+        s.poll(rows(SPEC, 300, {3: 2}, {3: 250}))
+    s.poller.publish = s.published.append
+    # the port came back before the next poll: against what was last reported (up) it is a bounce
+    assert s.poll(rows(SPEC, 500, {}, {3: 400})) == [(2, 3, "bounced")]
