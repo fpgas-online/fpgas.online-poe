@@ -84,6 +84,8 @@ def _write(sw: SyncSwitch, act: Action) -> None:
             sw.set_pvid(port, vid, force=True)
         case ("delete_vlan", vid):
             sw.delete_vlan(vid, force=True)
+        case _:
+            raise ValueError(f"unknown action: {act}")
 
 
 def _changed(was: InfraPorts, now: InfraPorts, act: Action
