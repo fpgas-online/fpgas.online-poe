@@ -16,9 +16,16 @@ from netgear_switch.protocols.snmp import oids
 from netgear_switch.protocols.snmp.client import SnmpClient
 from netgear_switch.protocols.snmp.parse import parse_vlans
 
-from .plan import Action, SwitchSpec, desired_state, diff, foreign_memberships
+from .plan import (
+    OWN_RANGE,
+    Action,
+    SwitchSpec,
+    desired_state,
+    diff,
+    foreign_memberships,
+)
 
-LIVE_TRIES = 5   # the live table may follow the configured one with a delay
+LIVE_TRIES = 10  # the live table may follow the configured one with a delay
 LIVE_WAIT = 2.0  # seconds between tries
 
 # vlan -> {trunk, uplink or other non-board port: TAGGED or UNTAGGED}
@@ -94,13 +101,21 @@ def _changed(was: InfraPorts, now: InfraPorts, act: Action
 
 def _put_back(sw: SyncSwitch, changed, was: InfraPorts, act: Action,
               board_ports: frozenset[int]) -> str:
-    try:
-        for vid, port, before, _ in changed:
+    errors = []
+    for vid, port, before, _ in changed:
+        try:
             sw.set_vlan_membership(vid, port, before, force=True)
+        except NetgearSwitchError as exc:  # the other ports still get their try
+            errors.append(f"; port {port} in VLAN {vid}: {exc}")
+    try:
         left = _changed(was, _infra_ports(sw.get_vlans(), board_ports), act)
     except NetgearSwitchError as exc:
-        return f"NOT put back: {exc}"
-    return "NOT put back: still different" if left else "put back, and read back as before"
+        return f"NOT put back, as far as known: {exc}" + "".join(errors)
+    if not left:
+        return "put back, and read back as before"
+    return ("NOT put back: " + ", ".join(f"port {port} in VLAN {vid}"
+                                         for vid, port, _, _ in left)
+            + "".join(errors))
 
 
 def _checked_write(sw: SyncSwitch, act: Action, desired, was: InfraPorts) -> InfraPorts:
@@ -152,13 +167,34 @@ def converge(sw: SyncSwitch, specs: list[SwitchSpec], index: int, *, apply: bool
     desired = desired_state(specs, index)
     vlans = sw.get_vlans()
     actions = diff(vlans, dict(sw.get_pvids()), desired)
+    if desired.management_vlan is None and any(
+            act[0] == "membership" and act[1] not in OWN_RANGE for act in actions):
+        raise ValueError(f"switch {index}: board ports are to leave VLANs outside "
+                         "the per-port range, and the config has no management_vlan "
+                         "to keep for last")
     if not apply or not actions:
         return actions
     infra = _infra_ports(vlans, desired.board_ports)
     for act in actions:
         infra = _checked_write(sw, act, desired, infra)
         report(act)
+    try:
+        _check_result(sw, desired, infra, client)
+    except NetgearSwitchError as exc:
+        raise ApplyError("every action is done, but the switch cannot be read "
+                         f"to check the result: {exc}") from exc
+    return actions
+
+
+def _check_result(sw: SyncSwitch, desired, infra: InfraPorts,
+                  client: SnmpClient | None) -> None:
     after = sw.get_vlans()
+    changed = _changed(infra, _infra_ports(after, desired.board_ports), ())
+    if changed:  # by a create, PVID or delete, or by someone else meanwhile
+        raise InfraPortsChanged("\n".join(
+            ["trunk or uplink ports changed during: the run, not by a membership write"]
+            + [f"  port {port} in VLAN {vid}: was {was.value}, became {now.value}"
+               for vid, port, was, now in changed] + ["  NOT put back"]))
     remaining = diff(after, dict(sw.get_pvids()), desired)
     foreign = foreign_memberships(after, desired)
     if client is not None and not remaining:
@@ -170,4 +206,3 @@ def converge(sw: SyncSwitch, specs: list[SwitchSpec], index: int, *, apply: bool
                 break
     if remaining or foreign:
         raise NotConverged(remaining, foreign)
-    return actions

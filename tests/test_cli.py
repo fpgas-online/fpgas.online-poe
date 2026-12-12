@@ -37,6 +37,7 @@ def test_check_then_apply_then_clean(tmp_path):
                 gateway_trunk_port: 49
                 downstream_trunk_ports: [50]
                 house_uplink_port: 52
+                management_vlan: 5
         """))
         base = ["--config", str(cfg), "--switch", "2"]
         env = {"FPGAS_SWITCH_COMMUNITY": vs.community}

@@ -113,8 +113,10 @@ def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
     5. access ports leave every VLAN but their own, whatever its ID and
        whether tagged or untagged (only after the PVID has moved to the
        port's own VLAN, so no port is left with a PVID it is not in). The
-       management VLAN comes last: should a write upset the trunk ports, it
-       happens, and stops the run, in a VLAN the switch is not managed through
+       management VLAN comes last: a write that leaves a trunk port changed
+       stops the run before the VLAN the switch is managed through. A change
+       between the S3300's two SETs is not seen this way, the second repairs
+       it; measured on that switch, the first SET un-tags no trunk port (#25)
     6. delete stale VLANs in OWN_RANGE
     VLANs are created and deleted only in OWN_RANGE. Outside it, the only
     writes are step 5's removals of board ports.
