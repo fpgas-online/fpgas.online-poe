@@ -94,6 +94,8 @@ Every error is JSON `{"error": "<reason>"}`.
 
 `/snmp/link` takes `{"port": ..., "switch": ..., "enabled": true|false}` and enables or disables that port at the switch (IF-MIB `ifAdminStatus`): the switch dashboard's link badge (Tim, 17 Oct 2026: "Clicking the badge should turn the link on / off"). It answers `{"link": "enabled"|"disabled", "next_in": <seconds>}`, the state read back from the switch. It has the same guards as `power` (an access port only: never a trunk or uplink, refused before the policy is asked; the site's policy; same-origin JSON) and the same holds, kept apart from the power's (a port's link and its PoE do not wait on each other). A write the switch does not read back is a 502 and holds nothing. The legacy single switch has no link control (503). Each request logs one INFO line `link <enable|disable> switch=S port=P from=... ua=... result=...`, and the board's page is told `snmp: set link <state>`. The dashboard's reading carries each port's `admin_enabled`.
 
+The site's own code power cycles a port with `snmp_switch.views.cycle_port(switch, port, why)`, which has no request and so does not ask the site's policy. It has the bound, the hold and the failures of `toggle`, as exceptions; `why` is logged and shown in the board page's status log.
+
 The access-port bound needs the switches file, so it exists on the per-port-VLAN scheme only. The legacy single switch has no description of its ports: there the policy alone decides. The switches file has no notion of a service port: one inside the access range is treated like any other access port (accepted only if the policy offers it).
 
 ### What the board page is told, and the port's lease

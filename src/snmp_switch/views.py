@@ -106,9 +106,13 @@ def board_group(ref):
 def notify_dcws(ref, gs, state, what="power"):
     """One "snmp: <gs> <what> <state>" line ("snmp: set power off", "snmp: set link disabled") in the status log of
     the board page for `ref`."""
+    tell_board_page(ref, f"snmp: {gs} {what} {state}")
+
+
+def tell_board_page(ref, line):
+    """One line in the status log of the board page for `ref`."""
     channel_layer = get_channel_layer()
-    async_to_sync(channel_layer.group_send)(
-        board_group(ref), {"type": "stat.message", "message": f"snmp: {gs} {what} {state}"})
+    async_to_sync(channel_layer.group_send)(board_group(ref), {"type": "stat.message", "message": line})
 
 
 def release_lease(ref, cause):
@@ -125,21 +129,56 @@ def status(ref):
     return JsonResponse({'state': open_port(ref).state()})
 
 
+class CycleHeld(Exception):
+    """The port was switched a moment ago; `wait` is the seconds until it may be again. Nothing was sent."""
+
+    def __init__(self, ref, wait):
+        super().__init__(f'{ref} was switched a moment ago; try again in {wait} seconds. '
+                         f'Nothing was sent to the switch')
+        self.wait = wait
+
+
+class CycleFailed(Exception):
+    """The switch did not confirm the power cycle. The message says what is known; the port's hold was given back."""
+
+
+def cycle_port(switch, port, why):
+    """Power cycle an access port for the site's own code, which has no request: ["off", "on"]. `switch` is the
+    switch's index (None: the legacy single switch). `why` goes to the log and to the board page's status log. The
+    port is bound and held as it is for a request (PoeNotABoardPort, CycleHeld), and the failures are the same
+    (CycleFailed, PoeConfigError, NetgearSwitchError); the site's policy is not asked, as the site is the caller."""
+    ref = requested_port({"port": port} if switch is None else {"port": port, "switch": switch})
+    try:
+        done = _cycle(ref, why)
+    except Exception as e:
+        log.warning("poe cycle %s why=%s result=error %s", ref, why, e)
+        raise
+    log.info("poe cycle %s why=%s result=%s", ref, why, done)
+    return done
+
+
 @poe_view
 def toggle(ref):
+    try:
+        return JsonResponse({str(ref.port): _cycle(ref)})
+    except CycleHeld as e:
+        response = JsonResponse({'error': str(e)}, status=429)
+        response['Retry-After'] = str(e.wait)
+        return response
+    except CycleFailed as e:
+        return JsonResponse({'error': str(e)}, status=502)
+
+
+def _cycle(ref, why=""):
     # turn the port off and on again; a cycle ends on, so it holds the port as a switch on does
 
     wait = seconds_until_toggle_allowed(ref, leaves_on=True)
     if wait:
-        response = JsonResponse(
-            {'error': f'{ref} was switched a moment ago; try again in {wait} seconds. '
-                      f'Nothing was sent to the switch'},
-            status=429)
-        response['Retry-After'] = str(wait)
-        return response
+        raise CycleHeld(ref, wait)
 
     poe = open_port(ref)
-    port = str(ref.port)
+    if why:
+        tell_board_page(ref, f"snmp: power cycle: {why}")
 
     # Off. If the switch did not take it, the port is most likely still on,
     # but that is not known: either way the "on" below is still sent.
@@ -178,20 +217,18 @@ def toggle(ref):
         # no power cycle to protect, and someone has to be able to switch
         # the port back on: the next Reset must not be told to wait
         release_toggle_claim(ref)
-        return JsonResponse(
-            {'error': f'switch: {ref} was switched off and the switch did not confirm switching it '
-                      f'back on ({on_error}). The port may be off: press Reset again, it can be '
-                      f'tried again at once'},
-            status=502)
+        raise CycleFailed(
+            f'switch: {ref} was switched off and the switch did not confirm switching it '
+            f'back on ({on_error}). The port may be off: press Reset again, it can be '
+            f'tried again at once')
     notify_dcws(ref, "set", on)
     if off_error is not None:
         release_toggle_claim(ref)
-        return JsonResponse(
-            {'error': f'switch: {ref} could not be switched off ({off_error}), so it was not '
-                      f'power-cycled; the port is on. Reset can be pressed again at once'},
-            status=502)
+        raise CycleFailed(
+            f'switch: {ref} could not be switched off ({off_error}), so it was not '
+            f'power-cycled; the port is on. Reset can be pressed again at once')
 
-    return JsonResponse({port: [off, on]})
+    return [off, on]
 
 
 # The most characters of a client's user agent or address that are logged.
