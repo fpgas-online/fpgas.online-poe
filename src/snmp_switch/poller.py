@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from netgear_switch.protocols.snmp.client import SnmpError
+
 from snmp_switch.switches import is_access_port
 from switch_setup.plan import hostname, vlan_id
 
@@ -167,6 +169,7 @@ class Poller:
     publish: object
     keepalive: object = lambda: None
     clock: object = time.time
+    monotonic: object = time.monotonic  # for the outage lengths only: the wall clock can be stepped
     last: dict = field(default_factory=dict)
     read_at: dict = field(default_factory=dict)
     known: dict = field(default_factory=dict)
@@ -181,12 +184,13 @@ class Poller:
         """One poll of every switch, then the reconciliation. Returns the changes seen."""
         self.polls += 1
         now = self.clock()
+        mono = self.monotonic()
         at = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
         seen = []
         read_any = False
         check = []  # (spec, port, since, cause): release when the port holds a lease granted before `since`
         for spec in self.specs:
-            current = self._read(spec, now)
+            current = self._read(spec, mono)
             if current is None:
                 continue
             read_any = True
@@ -218,7 +222,7 @@ class Poller:
                         check.append((spec, p, w.down_since, "down-port"))
                 else:
                     w.down_polls, w.down_since = 0, None
-        self._all_unread(read_any, now)
+        self._all_unread(read_any, mono)
         if check:
             self._reconcile(check, now)
         return seen
@@ -264,6 +268,18 @@ class Poller:
         outage = self.outages.pop(key, None)
         return None if outage is None else now - outage.since
 
+    @staticmethod
+    def _reason(exc):
+        """The type, and the text for our own PollError and the library's SnmpError, whose text is made of the
+        binary's name, the switch's address and net-snmp's stderr (the community is only in the command line, which
+        no message of the library repeats). Any other exception gives its type only."""
+        if not isinstance(exc, (PollError, SnmpError)):
+            return type(exc).__name__
+        reason = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, SnmpError) and "Timeout" in str(exc):
+            reason += "; a switch that is down and a wrong community look the same"
+        return reason
+
     def _read(self, spec, now):
         try:
             current = parse_read(spec, self.read(spec))
@@ -271,8 +287,7 @@ class Poller:
             self.totals["unread"] += 1
             length = self._outage_due(spec.index, now)
             if length is not None:
-                # only our own errors give their text: a library's can carry the command line, and the community
-                reason = f"{type(exc).__name__}: {exc}" if isinstance(exc, PollError) else type(exc).__name__
+                reason = self._reason(exc)
                 log.warning("switch %s: %s (%s); its ports are left as they were", spec.index,
                             "no complete reading" if length == 0 else f"still no complete reading for {duration(length)}",
                             reason)

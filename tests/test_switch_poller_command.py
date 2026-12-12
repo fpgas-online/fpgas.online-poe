@@ -83,25 +83,42 @@ class FakeClock:
 
 
 class FakeInfo:
-    def __init__(self, rc):
-        self.rc, self.done = rc, False
+    def __init__(self, rc, mid):
+        self.rc, self.mid = rc, mid
 
     def is_published(self):
-        return self.done
+        # paho's own: it raises for any message whose publish() left rc > 0, and a qos 1 publish made while
+        # disconnected leaves MQTT_ERR_NO_CONN there for good
+        if self.rc == mqtt.MQTT_ERR_QUEUE_SIZE:
+            raise ValueError("Message is not queued due to ERR_QUEUE_SIZE")
+        if self.rc > 0:
+            raise RuntimeError("Message publish failed")
+        return False
 
 
 class FakeClient:
-    """What the link uses of paho's client."""
+    """What the link uses of paho's client, behaving like it: publish() hands out a mid; the broker's confirmation
+    reaches on_publish in paho's thread, which can be before publish() has returned."""
 
     def __init__(self):
-        self.connected, self.rc, self.infos = False, mqtt.MQTT_ERR_NO_CONN, []
+        self.connected, self.rc, self.mid = False, mqtt.MQTT_ERR_NO_CONN, 0
+        self.confirm_early = False
+        self.during_publish = lambda: None
+        self.on_publish = None
 
     def is_connected(self):
         return self.connected
 
     def publish(self, topic, payload, qos):
-        self.infos.append(FakeInfo(self.rc))
-        return self.infos[-1]
+        self.during_publish()
+        self.mid += 1
+        info = FakeInfo(self.rc, self.mid)
+        if self.confirm_early and self.rc == mqtt.MQTT_ERR_SUCCESS:
+            self.confirm(info.mid)
+        return info
+
+    def confirm(self, mid):
+        self.on_publish(self, None, mid, ReasonCode(PacketTypes.PUBACK, "Success"), None)
 
 
 RECORD = {"switch": 2, "port": 3, "link": "down"}
@@ -167,9 +184,98 @@ def test_a_record_the_broker_confirmed_is_no_longer_waiting(caplog):
     caplog.set_level(logging.INFO)
     client, clock, broker = make()
     broker.publish(RECORD)
-    client.infos[0].done = True
     broker.publish(RECORD)
-    assert "1 waiting" in caplog.records[-1].getMessage()
+    client.confirm(1)
+    broker.publish(RECORD)
+    assert "2 waiting" in caplog.records[-1].getMessage()
+
+
+def test_a_record_published_while_the_broker_is_away_does_not_raise_and_is_not_lost(caplog):
+    # paho's MQTTMessageInfo.is_published() raises for rc > 0, which is what a qos 1 publish while disconnected has
+    caplog.set_level(logging.INFO)
+    client, clock, broker = make()
+    broker.publish(RECORD)
+    clock.now += OUTAGE_LOG_SECONDS
+    broker.tick()
+    go_connected(client, broker)
+    assert "1 waiting" in caplog.text and "MQTT connected to broker.example:1883" in caplog.text
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_a_long_run_while_connected_leaves_nothing_behind(early):
+    client, clock, broker = make()
+    go_connected(client, broker)
+    client.rc, client.confirm_early = mqtt.MQTT_ERR_SUCCESS, early
+    for mid in range(1, 1001):
+        broker.publish(RECORD)
+        if not early:
+            client.confirm(mid)
+    assert not broker.unconfirmed and not broker.early
+
+
+def test_a_confirmation_that_comes_before_publish_returned_is_not_counted_as_waiting(caplog):
+    caplog.set_level(logging.INFO)
+    client, clock, broker = make()
+    go_connected(client, broker)
+    client.rc, client.confirm_early = mqtt.MQTT_ERR_SUCCESS, True
+    broker.publish(RECORD)
+    assert broker.waiting() == 0 and "(sent to the broker)" in caplog.text
+
+
+def test_publish_is_not_called_with_the_lock_held():
+    client, clock, broker = make()
+    client.during_publish = lambda: pytest.fail("lock held") if broker.lock.locked() else None
+    broker.publish(RECORD)
+
+
+def test_a_record_the_client_took_but_could_not_send_is_queued_not_an_error(caplog):
+    # nothing after publish() has taken the message may raise: the change would be published a second time
+    caplog.set_level(logging.INFO)
+    client, clock, broker = make()
+    client.rc = mqtt.MQTT_ERR_CONN_LOST
+    broker.publish(RECORD)
+    assert "queued, 1 waiting" in caplog.text
+
+
+def test_a_record_that_does_not_serialise_raises_before_anything_is_handed_to_paho():
+    client, clock, broker = make()
+    with pytest.raises(TypeError):
+        broker.publish({"switch": 2, "port": 3, "link": object()})
+    assert client.mid == 0
+
+
+def test_an_exception_in_on_publish_is_logged_and_does_not_reach_paho(caplog):
+    client, clock, broker = make()
+    broker.on_publish(client, None, [], None, None)  # an unhashable mid: the callback itself fails
+    assert "callback on_publish failed" in caplog.text
+
+
+def test_a_real_client_that_never_connected_queues_and_the_lines_come(caplog):
+    caplog.set_level(logging.INFO)
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)  # no connect call: no network
+    clock = FakeClock()
+    broker = switch_poller.Broker(client, "t", "broker.example", 1883, clock=clock)
+    broker.publish(RECORD)
+    broker.publish(RECORD)
+    lines = [r.getMessage() for r in caplog.records if "link down" in r.getMessage()]
+    assert "queued, 1 waiting" in lines[0] and "queued, 2 waiting" in lines[1]
+    clock.now += OUTAGE_LOG_SECONDS
+    broker.tick()
+    assert "still not connected" in caplog.text and "2 waiting" in caplog.text
+    client.on_connect(client, None, mqtt.ConnectFlags(False), connack(), None)
+    assert "MQTT connected to broker.example:1883" in caplog.text and "2 waiting" in caplog.text
+    client.on_publish(client, None, 1, ReasonCode(PacketTypes.PUBACK, "Success"), None)
+    assert broker.waiting() == 1
+
+
+def test_a_refused_connect_keeps_its_reason_when_paho_then_calls_on_disconnect(caplog):
+    client, clock, broker = make()
+    broker.on_connect(client, None, mqtt.ConnectFlags(False), connack("Not authorized"), None)
+    go_away(client, broker, "Unspecified error")  # what paho calls after a refused CONNACK
+    clock.now += OUTAGE_LOG_SECONDS
+    broker.tick()
+    again = [r.getMessage() for r in caplog.records if "still not connected" in r.getMessage()]
+    assert len(again) == 1 and "Not authorized" in again[0] and "Unspecified error" not in again[0]
 
 
 def test_a_failed_connect_is_logged_with_its_reason_once_per_outage_and_then_every_interval(caplog):

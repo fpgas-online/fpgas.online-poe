@@ -3,7 +3,7 @@
 import logging
 
 import pytest
-from netgear_switch.protocols.snmp.client import SnmpRow
+from netgear_switch.protocols.snmp.client import SnmpError, SnmpRow
 
 from snmp_switch.poller import (
     IF_LAST_CHANGE,
@@ -53,10 +53,11 @@ class Script:
         self.kept_alive = 0
         self.tables_read = 0
         self.now = 1_000_000.0
+        self.mono = 5_000.0  # the monotonic clock, for the outage lengths: it only runs forward
         self.poller = Poller(
             specs=list(specs), read=self.read, port_table=self.port_table,
             leases=lambda: list(self.leases), release=self.release, publish=self.published.append,
-            keepalive=self.keepalive, clock=lambda: self.now)
+            keepalive=self.keepalive, clock=lambda: self.now, monotonic=lambda: self.mono)
 
     def port_table(self):
         self.tables_read += 1
@@ -81,6 +82,7 @@ class Script:
         for spec, answer in zip(self.poller.specs, answers, strict=True):
             self.answers[spec.index].append(answer)
         self.now += seconds
+        self.mono += seconds
         return [(c.switch, c.port, c.link) for c in self.poller.poll_once()]
 
 
@@ -342,17 +344,44 @@ def test_a_switch_that_stays_away_is_logged_at_the_start_every_interval_and_at_t
     assert not [m for m in messages(caplog) if m.startswith("switch 1")]
 
 
-def test_the_reason_is_the_type_and_for_our_own_errors_the_text_but_never_a_foreign_text(caplog):
-    class SnmpError(Exception):
-        pass
-
+def test_the_library_snmp_error_gives_its_text_and_says_a_timeout_looks_like_a_wrong_community(caplog):
     s = Script()
     s.poll(rows(SPEC, 100, {}))
-    s.poll(SnmpError("snmpget -c hunter2 failed"))
+    s.poll(SnmpError("snmpget exited 1 for 192.0.2.1: Timeout: No Response from 192.0.2.1."))
+    assert "SnmpError: snmpget exited 1 for 192.0.2.1: Timeout: No Response from 192.0.2.1." in caplog.text
+    assert "a switch that is down and a wrong community look the same" in caplog.text
+
+
+def test_an_snmp_error_that_is_not_a_timeout_does_not_get_the_timeout_hint(caplog):
+    s = Script()
+    s.poll(rows(SPEC, 100, {}))
+    s.poll(SnmpError("net-snmp not installed: 'snmpget' is not on PATH"))
+    assert "not installed" in caplog.text and "wrong community" not in caplog.text
+
+
+def test_the_reason_is_only_the_type_for_any_other_exception_and_the_text_for_our_own(caplog):
+    s = Script()
+    s.poll(rows(SPEC, 100, {}))
+    s.poll(RuntimeError("snmpget -c hunter2 failed"))
     s.poll(rows(SPEC, 300, {}, drop=(1,)), seconds=OUTAGE_LOG_SECONDS)
     text = caplog.text
-    assert "SnmpError" in text and "hunter2" not in text
+    assert "RuntimeError" in text and "hunter2" not in text
     assert "PollError" in text and "values missing" in text
+
+
+def test_a_wall_clock_that_jumps_does_not_change_the_outage_rhythm_or_lengths(caplog):
+    caplog.set_level(logging.INFO)
+    s = Script()
+    s.poll(rows(SPEC, 100, {}))
+    half = OUTAGE_LOG_SECONDS / 2
+    s.poll(TimeoutError("a"), seconds=half)
+    s.now -= 3600  # ntp steps the clock back an hour
+    s.poll(TimeoutError("a"), seconds=half)
+    s.now += 7200
+    s.poll(TimeoutError("a"), seconds=half)
+    s.poll(rows(SPEC, 900, {}), seconds=half)
+    assert f"switch 2: still no complete reading for {duration(OUTAGE_LOG_SECONDS)}" in caplog.text
+    assert f"switch 2: answering again after {duration(OUTAGE_LOG_SECONDS + half)}" in caplog.text
 
 
 def test_no_switch_read_at_all_is_an_error_in_the_same_rhythm_and_its_end_is_logged(caplog):

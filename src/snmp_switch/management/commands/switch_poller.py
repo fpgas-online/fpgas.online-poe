@@ -77,13 +77,16 @@ class Broker:
         self.since = self.logged = clock()  # connect_async has just been called: away since now
         self.said = False  # whether this outage has had its first line
         self.reason = "not connected yet"
-        self.pending = []  # the MQTTMessageInfo of each record not yet confirmed by the broker
-        client.on_connect, client.on_connect_fail, client.on_disconnect = (
-            self.on_connect, self.on_connect_fail, self.on_disconnect)
+        # The mids of the records not yet confirmed by the broker, and the mids confirmed (in paho's thread) before
+        # publish() had returned their own. Each record adds its mid to one and the confirmation takes it from the
+        # other, so neither grows while the link works. (MQTTMessageInfo.is_published() is not used: it raises for
+        # any message published while disconnected, whose rc stays MQTT_ERR_NO_CONN.)
+        self.unconfirmed, self.early = set(), set()
+        client.on_connect, client.on_connect_fail, client.on_disconnect, client.on_publish = (
+            self.on_connect, self.on_connect_fail, self.on_disconnect, self.on_publish)
 
     def waiting(self):
-        self.pending = [info for info in self.pending if not info.is_published()]
-        return len(self.pending)
+        return len(self.unconfirmed)
 
     def _away(self, what, reason):
         """Under the lock: the broker is not there. The first line of an outage is written at once, the repeats by
@@ -117,7 +120,18 @@ class Broker:
     @guarded
     def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         with self.lock:
-            self._away("disconnected", str(reason_code))
+            # after a refused CONNACK paho calls this too, with "Unspecified error": that must not replace the
+            # reason the failed connect already gave
+            if self.connected:
+                self._away("disconnected", str(reason_code))
+
+    @guarded
+    def on_publish(self, client, userdata, mid, reason_code, properties):
+        with self.lock:
+            if mid in self.unconfirmed:
+                self.unconfirmed.discard(mid)
+            else:
+                self.early.add(mid)  # confirmed before publish() returned: publish() takes it from here
 
     @guarded
     def tick(self):
@@ -130,14 +144,25 @@ class Broker:
                             duration(now - self.since), self.reason, self.waiting())
 
     def publish(self, record):
-        info = self.client.publish(self.topic, json.dumps(record), qos=1)
-        if info.rc not in (mqtt.MQTT_ERR_SUCCESS, mqtt.MQTT_ERR_NO_CONN):  # NO_CONN: queued for the reconnect
+        payload = json.dumps(record)
+        what = f"switch {record['switch']} port {record['port']}: link {record['link']}"
+        # not under the lock: paho's thread can be in a callback that wants it. From here on nothing may raise
+        # (the change would be published again), except for a message paho did not take
+        info = self.client.publish(self.topic, payload, qos=1)
+        if info.rc == mqtt.MQTT_ERR_QUEUE_SIZE:
             raise RuntimeError(f"MQTT publish refused: {mqtt.error_string(info.rc)}")
         with self.lock:
-            self.pending.append(info)
-            sent = info.rc == mqtt.MQTT_ERR_SUCCESS and self.client.is_connected()
-            how = "sent to the broker" if sent else f"queued, {self.waiting()} waiting for the broker"
-        log.info("switch %s port %s: link %s (%s)", record["switch"], record["port"], record["link"], how)
+            if info.mid in self.early:
+                self.early.discard(info.mid)
+            else:
+                self.unconfirmed.add(info.mid)
+            waiting = self.waiting()
+        # rc NO_CONN: the message is queued in paho for the reconnect
+        if info.rc == mqtt.MQTT_ERR_SUCCESS and self.client.is_connected():
+            log.info("%s (sent to the broker)", what)
+        else:
+            odd = "" if info.rc in (mqtt.MQTT_ERR_SUCCESS, mqtt.MQTT_ERR_NO_CONN) else f"; {mqtt.error_string(info.rc)}"
+            log.info("%s (queued, %d waiting for the broker%s)", what, waiting, odd)
 
 
 class Command(BaseCommand):
