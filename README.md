@@ -59,6 +59,13 @@ one switch is configured. Needs the net-snmp CLI tools (apt: `snmp`) on the host
 | `SNMP_SWITCH_PRIV_PROTOCOL` | Privacy protocol |
 | `SNMP_SWITCH_PRIVKEY` | Privacy key |
 
+`SNMP_SWITCH_AUTH_PROTOCOL` is one of `NoAuth`, `MD5`, `SHA` (SHA-1), `SHA224`, `SHA256`, `SHA384`, `SHA512`;
+`SNMP_SWITCH_PRIV_PROTOCOL` one of `NoPriv`, `DES`, `3DES`, `AES` (AES-128), `AES128`, `AES192`, `AES192BLMT`,
+`AES256`, `AES256BLMT`. Any other value, or a missing host, username, OID or key the protocol needs, is a
+configuration error (503) that names the variable. `python -m snmp_switch.utils PORT [1|2]` (what `scripts/poe.sh`
+runs) prints the reason on stderr and exits 1 when the switch does not answer; `--test` prints the settings with the
+keys hidden.
+
 These are set by the [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra) Ansible `snmp` role via `/etc/environment`.
 
 ### Which requests the Django views act on
@@ -85,8 +92,8 @@ What a request gets:
 | 400 | The body is not JSON, or the port or switch is not a whole number in range, or the switch is not configured. |
 | 403 | The port is not one of the switch's access ports, or is one the switches file gives another job (gateway trunk, downstream trunk, uplink): refused before the policy is asked, so no registration, wrong or forged, can reach it. Or the policy says the port is not a board the site offers. Nothing is sent to the switch. |
 | 429 | `toggle` or `power` of a port still held by its last switch, with a `Retry-After` header (seconds left). Nothing is sent to the switch. |
-| 502 | The switch did not answer. For `toggle`: "on" is tried again a few times after "off"; if the port may still be off, or the power cycle did not happen, the rate-limit claim is given back so that it can be tried again at once, and the error says so. |
-| 503 | No policy, no rate-limit store (or it is not answering), or no switch configured. |
+| 502 | The switch did not answer, answered with an error or with something that is neither on nor off (the legacy switch), or does not list the port as a PoE port. The error is a fixed text; the switch library's own text, which can name the switch's address, is only logged. For `toggle`: "on" is tried again a few times after "off"; if the port may still be off, or the power cycle did not happen (the switch did not take the "off" either: "on" is still sent, and nothing was reset), the rate-limit claim is given back so that it can be tried again at once, and the error says so. |
+| 503 | No policy, no rate-limit store (or it is not answering), or no switch configured (or not fully: a switch's community, a legacy `SNMP_SWITCH_*` variable; the error names the variable, never its value). This is worked out before the port is claimed, so a 503 for configuration holds nothing, for `toggle`, `power` and `link` alike. |
 
 Every error is JSON `{"error": "<reason>"}`.
 
@@ -100,7 +107,10 @@ The access-port bound needs the switches file, so it exists on the per-port-VLAN
 
 ### What the board page is told, and the port's lease
 
-`toggle` and `power` send one line, `snmp: set power <state>`, to the status log of the board's page: channel
+`toggle` and `power` send one line, `snmp: set power <state>` (`link`: `snmp: set link <state>`; a `toggle` with a
+reason first sends `snmp: power cycle: <why>`), to the status log of the board's page, once the switch is done, so
+that nothing but the switch comes between the "off" and the "on". A line that cannot be sent (no channel layer, one
+that fails or does not answer in 2 seconds) is logged and changes nothing else. Channel
 group `pistat_<the Pi's hostname>` (`pistat_pi-sw2-p46`) on the per-port-VLAN switches, `pistat_pi<port>` on the
 legacy single switch. `status` sends nothing; the page shows its own answer.
 
