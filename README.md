@@ -94,6 +94,8 @@ Every error is JSON `{"error": "<reason>"}`.
 
 `/snmp/link` takes `{"port": ..., "switch": ..., "enabled": true|false}` and enables or disables that port at the switch (IF-MIB `ifAdminStatus`): the switch dashboard's link badge (Tim, 17 Oct 2026: "Clicking the badge should turn the link on / off"). It answers `{"link": "enabled"|"disabled", "next_in": <seconds>}`, the state read back from the switch. It has the same guards as `power` (an access port only: never a trunk or uplink, refused before the policy is asked; the site's policy; same-origin JSON) and the same holds, kept apart from the power's (a port's link and its PoE do not wait on each other). A write the switch does not read back is a 502 and holds nothing. The legacy single switch has no link control (503). Each request logs one INFO line `link <enable|disable> switch=S port=P from=... ua=... result=...`, and the board's page is told `snmp: set link <state>`. The dashboard's reading carries each port's `admin_enabled`.
 
+The site's own code power cycles a port with `snmp_switch.views.cycle_port(switch, port, why)`, which has no request and so does not ask the site's policy. It has the bound, the hold and the failures of `toggle`, as exceptions; `why` is logged and shown in the board page's status log.
+
 The access-port bound needs the switches file, so it exists on the per-port-VLAN scheme only. The legacy single switch has no description of its ports: there the policy alone decides. The switches file has no notion of a service port: one inside the access range is treated like any other access port (accepted only if the policy offers it).
 
 ### What the board page is told, and the port's lease
@@ -153,7 +155,9 @@ Converges a Netgear PoE switch's VLAN config (VLAN-per-port isolation for the
 FPGA network) to the desired state derived from a YAML `switches:` config —
 the same schema as the infra repo's host_vars `switches:` list (keys:
 `index, model, mgmt_host, access_ports, gateway_trunk_port,
-downstream_trunk_ports, house_uplink_port`).
+downstream_trunk_ports, house_uplink_port`, and `management_vlan`, the VLAN the
+switch is managed in: board ports leave it last, and without the key the tool
+refuses to take them out of any VLAN outside 2101-2348).
 
 ```
 fpgas-switch-setup --config FILE --switch N [--apply] [--community STR] [--host HOST]
@@ -166,8 +170,19 @@ fpgas-switch-setup --config FILE --switch N [--apply] [--community STR] [--host 
 - `--host HOST` -- override the config's `mgmt_host` for this run
 
 Check mode (the default) prints each pending action and never writes to the
-switch. Only VLANs 2101-2348 and the owned ports' VLAN 1 membership are ever
-touched.
+switch. VLANs are created and deleted only in 2101-2348. A board (access) port
+is made an untagged member of its own VLAN and removed from every other VLAN,
+whatever its ID, tagged or untagged. A trunk or uplink port inside the
+`access_ports` range is refused before the switch is contacted.
+
+`--apply` prints each action once it is done. Removing a board port rewrites the
+VLAN's whole port list, so after each membership write the trunk and uplink ports
+are compared with what they were; if one changed, the tool tries to put it back,
+says whether it did, and stops. A write that answered with an error but took effect does not stop the run.
+At the end, and also when there was nothing to do, the board ports are checked in
+the live VLAN table too, so a switch that still forwards an old VLAN is not
+reported as in sync.
+Nothing is saved to the switch's startup configuration (#27).
 
 **Exit codes:**
 
@@ -175,7 +190,8 @@ touched.
 |------|---------|
 | `0` | In sync (check mode, nothing pending) or applied cleanly |
 | `2` | Drift found in check mode (nothing was written) -- pairs with Ansible's `changed_when: rc == 2` |
-| `1` | Error (bad config, missing community, etc.) |
+| `1` | Error: bad config, missing community, switch not answering before anything was written, or a write it did not carry out. Actions printed before it are done |
+| `3` | The switch is not as planned: a trunk or uplink port changed, it could not be read after a write or at the end, or it still differs at the end. stderr says which |
 
 Example, against a local `ngsw serve` mock:
 

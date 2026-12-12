@@ -611,6 +611,48 @@ def test_only_post_is_answered(switch_2_untouchable, path):
     assert Client().get(path).status_code == 405
 
 
+# --- cycle_port: the site's own code power cycles a port, with no request ----------
+
+
+WHY = "the FPGA did not restart with its Pi"
+
+
+def test_cycle_port_power_cycles_an_access_port_without_asking_the_policy(switch_2, monkeypatch, caplog):
+    said = []
+    monkeypatch.setattr("snmp_switch.views.tell_board_page", lambda ref, line: said.append((ref.switch, ref.port, line)))
+    with caplog.at_level(logging.INFO, "snmp_switch.views"):
+        assert views.cycle_port(2, OTHER_PORT, WHY) == ["off", "on"]  # a port the policy does not offer
+    assert policy.ASKED == []
+    assert switch_2.state.poe[OTHER_PORT].admin is True
+    assert said[0] == (2, OTHER_PORT, f"snmp: power cycle: {WHY}")
+    assert [line for *_, line in said[1:]] == ["snmp: set power off", "snmp: set power on"]
+    assert WHY in caplog.text and "result=['off', 'on']" in caplog.text
+
+
+@pytest.mark.parametrize("port", [TRUNK_PORT, UPLINK_PORT])
+def test_cycle_port_never_touches_a_trunk_or_the_uplink(switch_2_untouchable, port):
+    with pytest.raises(switches.PoeNotABoardPort):
+        views.cycle_port(2, port, WHY)
+
+
+def test_cycle_port_shares_the_hold_with_toggle(legacy_switch):
+    views.cycle_port(None, 9, WHY)
+    assert legacy_switch == [("set", "9", "2"), ("set", "9", "1")]
+    with pytest.raises(views.CycleHeld) as held:
+        views.cycle_port(None, 9, WHY)
+    assert held.value.wait == 60
+    assert post("/toggle", {"port": "9"}).status_code == 429
+    assert len(legacy_switch) == 2
+
+
+def test_cycle_port_says_when_the_port_may_be_left_off(flaky_on, legacy_switch, caplog):
+    flaky_on["on"] = 3  # every try
+    with pytest.raises(views.CycleFailed, match="The port may be off"):
+        views.cycle_port(None, 9, WHY)
+    assert "result=error" in caplog.text
+    assert views.cycle_port(None, 9, WHY) == ["off", "on"]  # the hold was given back
+
+
 # --- /power: switch one port on or off (the switch dashboard's PoE toggle) ------
 
 LOGGER = "snmp_switch.views"
