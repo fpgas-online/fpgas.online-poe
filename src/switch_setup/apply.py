@@ -37,12 +37,13 @@ class ApplyError(RuntimeError):
 
 
 class NotConverged(ApplyError):
-    """The switch, read back after an apply, still differs from the plan."""
+    """The switch still differs from the plan, after an apply or, in the live
+    VLAN table only, with nothing left to write."""
 
     def __init__(self, remaining: list[Action], foreign: dict[int, list[int]]):
         self.remaining = remaining
         self.foreign = foreign
-        lines = [f"switch not converged after apply: "
+        lines = [f"switch not converged: "
                  f"{len(remaining)} action(s) still pending"]
         lines += [f"  pending: {' '.join(map(str, act))}" for act in remaining]
         lines += [f"  board port {port} is still a member of VLAN(s) "
@@ -163,7 +164,8 @@ def converge(sw: SyncSwitch, specs: list[SwitchSpec], index: int, *, apply: bool
     """The actions to converge switch `index`; with `apply`, done and checked.
 
     `report` is called with each action once it is done. `client` reads the live
-    VLAN table for the last check; without it only the configured one is read."""
+    VLAN table for the last check, which is also made when there is nothing to
+    do; without it only the configured table is read."""
     desired = desired_state(specs, index)
     vlans = sw.get_vlans()
     actions = diff(vlans, dict(sw.get_pvids()), desired)
@@ -172,7 +174,7 @@ def converge(sw: SyncSwitch, specs: list[SwitchSpec], index: int, *, apply: bool
         raise ValueError(f"switch {index}: board ports are to leave VLANs outside "
                          "the per-port range, and the config has no management_vlan "
                          "to keep for last")
-    if not apply or not actions:
+    if actions and not apply:
         return actions
     infra = _infra_ports(vlans, desired.board_ports)
     for act in actions:
@@ -181,6 +183,8 @@ def converge(sw: SyncSwitch, specs: list[SwitchSpec], index: int, *, apply: bool
     try:
         _check_result(sw, desired, infra, client)
     except NetgearSwitchError as exc:
+        if not actions:
+            raise  # nothing was written: an error like any other
         raise ApplyError("every action is done, but the switch cannot be read "
                          f"to check the result: {exc}") from exc
     return actions

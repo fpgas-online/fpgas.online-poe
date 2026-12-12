@@ -177,7 +177,9 @@ whatever its ID, tagged or untagged. A trunk or uplink port inside the
 VLAN's whole port list, so after each membership write the trunk and uplink ports
 are compared with what they were; if one changed, the tool tries to put it back,
 says whether it did, and stops. A write that answered with an error but took effect does not stop the run.
-At the end the switch is read back, board ports also from the live VLAN table.
+At the end, and also when there was nothing to do, the board ports are checked in
+the live VLAN table too, so a switch that still forwards an old VLAN is not
+reported as in sync.
 Nothing is saved to the switch's startup configuration (#27).
 
 **Exit codes:**
@@ -187,7 +189,7 @@ Nothing is saved to the switch's startup configuration (#27).
 | `0` | In sync (check mode, nothing pending) or applied cleanly |
 | `2` | Drift found in check mode (nothing was written) -- pairs with Ansible's `changed_when: rc == 2` |
 | `1` | Error: bad config, missing community, switch not answering before anything was written, or a write it did not carry out. Actions printed before it are done |
-| `3` | The switch was written to and is not as planned: a trunk or uplink port changed, it could not be read after a write or at the end, or it still differs at the end. stderr says which |
+| `3` | The switch is not as planned: a trunk or uplink port changed, it could not be read after a write or at the end, or it still differs at the end. stderr says which |
 
 Example, against a local `ngsw serve` mock:
 

@@ -263,6 +263,11 @@ def test_fails_when_the_live_table_still_has_the_board_port(s3300, monkeypatch):
         converge(sw, S3300_SPECS, 2, apply=True, client=client)
     assert err.value.foreign == {1: [21], 2: [21], 3: [21], 4: [5]}
     assert "board port 3 is still a member of VLAN(s) 21" in str(err.value)
+    # nothing is left to write, and a second run still says so
+    for apply in (True, False):
+        with pytest.raises(NotConverged) as err:
+            converge(sw, S3300_SPECS, 2, apply=apply, client=client)
+        assert err.value.remaining == [] and err.value.foreign[4] == [5]
 
 
 def test_fails_when_a_later_write_undoes_an_earlier_one(s3300):
