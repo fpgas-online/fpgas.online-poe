@@ -252,16 +252,15 @@ def test_sigterm_during_the_run_exits_zero():
 # -- and the same verdict from a single sweep -------------------------------
 
 
-def test_once_exits_non_zero_when_the_sweep_is_unhealthy(tmp_path, caplog):
+def test_once_exits_non_zero_when_the_sweep_is_unhealthy(tmp_path, monkeypatch, caplog):
     """`--once` is what the role's verify step and the README's pre-enable
     gate both run. Reporting success having found nothing is the exact shape
     of a wrong community or a dead key."""
     (tmp_path / "root/etc").mkdir(parents=True)
-    switches = tmp_path / "switches.yml"
-    switches.write_text("switches: []\n")
+    monkeypatch.setattr(Watchdog, "scan", lambda self: ([], 0))  # no port has a board
     watchdog = tmp_path / "watchdog.yml"
     watchdog.write_text(textwrap.dedent(f"""
-        switches_config: {switches}
+        switches_config: /s
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh

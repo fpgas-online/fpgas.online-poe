@@ -12,6 +12,7 @@ from fleet_watchdog import memory
 from fleet_watchdog.cli import main
 from fleet_watchdog.config import WatchdogConfig
 from fleet_watchdog.policy import BoardState, Camera, Observation, Reason
+from fleet_watchdog.service import Watchdog
 from fleet_watchdog.switches import make_board
 from tests.watchdog_fakes import FakeSwitch, FakeSwitchWatchdog
 
@@ -469,12 +470,12 @@ def test_a_board_of_ours_without_power_is_named_every_sweep(build, caplog):
         assert said(caplog, str(EMPTY), "the switch says: searching")
 
 
-def test_nothing_but_a_dry_run_goes_beside_a_running_service(tmp_path):
+def test_nothing_but_a_dry_run_goes_beside_a_running_service(tmp_path, monkeypatch):
     (tmp_path / "root/etc").mkdir(parents=True)
-    (tmp_path / "switches.yml").write_text("switches: []\n")
+    monkeypatch.setattr(Watchdog, "scan", lambda self: ([], 0))  # no port has a board
     config = tmp_path / "watchdog.yml"
     config.write_text(
-        f"switches_config: {tmp_path}/switches.yml\npib_network: '10.21'\nssh_key: /k\n"
+        "switches_config: /s\npib_network: '10.21'\nssh_key: /k\n"
         f"known_hosts: /kh\nstate_dir: {tmp_path}\nnfs_root: {tmp_path}/root\n"
     )
     with memory.exclusive(str(tmp_path)):
