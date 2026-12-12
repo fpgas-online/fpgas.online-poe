@@ -1,29 +1,55 @@
 """What the service keeps across a restart: one JSON file in `state_dir`.
 
-Which ports our login has worked on, and how many power cycles have been used
-up on each. A missing file is an empty memory, as at the first start. A file
+Which ports our login has worked on and when the board there last started, how
+many power cycles have been used up on each, and which ports this service has
+switched off and not yet on again. A missing file is an empty memory, as at the first start. A file
 that cannot be read or understood is an error, never an empty memory: that
 would turn every board that is dead at the moment into one that is not ours.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
-from typing import Mapping
+from typing import Iterator, Mapping
 
 from .policy import BoardState
 from .switches import Board, make_board
 
 FILE_NAME = "ports.json"
+LOCK_NAME = "ports.lock"
 VERSION = 1
 
-_COUNTS = ("unanswered_cycles", "camera_cycles")
-_KEYS = frozenset({"switch", "port", "answered", *_COUNTS})
+_FLAGS = ("answered", "switched_off")
+_COUNTS = ("unanswered_cycles", "camera_cycles", "recovery_attempts")
+_KEPT = (*_FLAGS, "started", *_COUNTS)
+_KEYS = frozenset({"switch", "port", *_KEPT})
 
 
 class MemoryUnusable(Exception):
     """The file cannot be read, understood or written."""
+
+
+@contextlib.contextmanager
+def exclusive(state_dir: str) -> Iterator[None]:
+    """Only one service at a time may act. A second one would take a port that
+    the first has switched off for one that was left off, and each would write
+    over what the other remembers."""
+    path = os.path.join(state_dir, LOCK_NAME)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CREAT, 0o644)
+    except OSError as exc:
+        raise MemoryUnusable(f"cannot write {path}: {exc}") from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise MemoryUnusable(f"{path} is locked: the service is already running") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 def load(state_dir: str, pib_network: str) -> dict[Board, BoardState]:
@@ -54,24 +80,24 @@ def _parse(text: str, pib_network: str) -> dict[Board, BoardState]:
         if not isinstance(port, dict) or set(port) != _KEYS:
             raise ValueError(f"a port needs exactly the keys {sorted(_KEYS)}, got {port!r}")
         # type(), not isinstance(): True is an int to Python.
-        if type(port["answered"]) is not bool or any(
-            type(port[key]) is not int or port[key] < 0 for key in _KEYS - {"answered"}
+        numbers = ["switch", "port", *_COUNTS] + (["started"] if port["started"] is not None else [])
+        if any(type(port[key]) is not bool for key in _FLAGS) or any(
+            type(port[key]) is not int or port[key] < 0 for key in numbers
         ):
             raise ValueError(f"a value of the wrong type in {port!r}")
         board = make_board(port["switch"], port["port"], pib_network)
         if board in states:
             raise ValueError(f"{board} is there twice")
-        states[board] = BoardState(answered=port["answered"], **{key: port[key] for key in _COUNTS})
+        states[board] = BoardState(**{key: port[key] for key in _KEPT})
     return states
 
 
 def render(states: Mapping[Board, BoardState]) -> str:
     """The file's text. A port about which there is nothing to remember is left out."""
     ports = [
-        {"switch": board.switch, "port": board.port, "answered": state.answered,
-         **{key: getattr(state, key) for key in _COUNTS}}
+        {"switch": board.switch, "port": board.port, **{key: getattr(state, key) for key in _KEPT}}
         for board, state in sorted(states.items(), key=lambda item: (item[0].switch, item[0].port))
-        if state.answered or any(getattr(state, key) for key in _COUNTS)
+        if any(getattr(state, key) for key in _KEPT)
     ]
     return json.dumps({"version": VERSION, "ports": ports}, indent=1) + "\n"
 

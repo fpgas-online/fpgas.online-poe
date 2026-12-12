@@ -82,7 +82,7 @@ def test_a_port_that_never_goes_off_raises_before_the_dwell(sw, monkeypatch):
             sleep=slept.append,
             clock=iter([0, 1, 31]).__next__,
         )
-    assert 30 not in slept  # never dwelled, never turned anything back on
+    assert 30 not in slept  # never dwelled
 
 
 def test_a_port_that_never_comes_back_raises(sw, monkeypatch):

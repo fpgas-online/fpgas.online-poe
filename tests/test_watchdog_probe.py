@@ -20,7 +20,7 @@ def cfg(**overrides):
         switches_config="/s",
         pib_network="10.21",
         ssh_key="/var/lib/fleet-watchdog/id_ed25519",
-        known_hosts="/var/lib/fleet-watchdog/known_hosts", state_dir="/sd",
+        known_hosts="/var/lib/fleet-watchdog/known_hosts", state_dir="/sd", nfs_root="/nfs",
         ssh_timeout=2,
     )
     return dataclasses.replace(base, **overrides)
@@ -228,3 +228,57 @@ def test_a_hanging_systemctl_is_our_probe_error_not_a_dead_board(tmp_path, monke
     [o] = probe_all(SshProbe(cfg(ssh_timeout=1)), [BOARD], concurrency=1)
     assert o.internal is True
     assert "timed out" in o.error
+
+
+# -- it did not let us in, or it did not answer -----------------------------
+
+
+@pytest.mark.parametrize("says,code,refused,foreign", [
+    ("pi@10.21.2.42: Permission denied (publickey).", 255, True, False),
+    ("Received disconnect from 10.21.2.42 port 22:2: Too many authentication failures", 255, True, False),
+    ("kex_exchange_identification: Connection closed by remote host", 255, True, False),
+    ("kex_exchange_identification: read: Connection reset by peer", 255, True, False),
+    ("cat: error while loading shared libraries: Stale file handle", 127, True, False),
+    ("ssh: connect to host 10.21.2.42 port 22: Connection timed out", 255, False, False),
+    ("ssh: connect to host 10.21.2.42 port 22: No route to host", 255, False, False),
+    ("ssh: connect to host 10.21.2.42 port 22: Connection refused", 255, False, False),
+    ("ssh: connect to host 10.21.2.42 port 22: Connection reset by peer", 255, False, False),
+    ("Connection timed out during banner exchange", 255, False, False),
+    ("Host key verification failed.", 255, False, True),
+])
+def test_a_refused_login_is_told_from_no_answer_and_from_another_machine(
+    tmp_path, monkeypatch, says, code, refused, foreign
+):
+    fake_ssh(tmp_path, monkeypatch, f"""
+        import sys
+        print({says!r}, file=sys.stderr)
+        sys.exit({code})
+    """)
+    o = SshProbe(cfg())(BOARD)
+    assert (o.ok, o.refused, o.foreign) == (False, refused, foreign)
+
+
+def test_an_ssh_that_was_killed_here_says_nothing_about_the_board(tmp_path, monkeypatch):
+    fake_ssh(tmp_path, monkeypatch, """
+        import os
+        os.kill(os.getpid(), 15)
+    """)
+    o = SshProbe(cfg())(BOARD)
+    assert (o.ok, o.internal) == (False, True)
+
+
+def test_an_ssh_that_cannot_be_started_says_nothing_about_the_board(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    o = SshProbe(cfg())(BOARD)
+    assert (o.ok, o.internal) == (False, True)
+
+
+def test_no_more_boards_are_asked_once_the_service_is_to_stop():
+    asked = []
+    boards = [make_board(2, port, "10.21") for port in range(1, 6)]
+    got = probe_all(
+        lambda b: (asked.append(b), parse_output(b, "", "timed out"))[1],
+        boards, 1, stopping=lambda: len(asked) == 2,
+    )
+    assert asked == boards[:2]
+    assert [o.board for o in got] == boards[:2]

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import sys
 
 from .config import load_config
-from .memory import MemoryUnusable
+from .memory import MemoryUnusable, exclusive
 from .policy import Observation
+from .root import RootUnusable
 from .service import Watchdog
 
 
@@ -41,26 +43,29 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as exc:
         raise SystemExit(f"cannot read {args.config}: {exc}") from exc
 
+    if args.dry_run and not args.once:
+        raise SystemExit("--dry-run needs --once")
     probe = _stub_probe if args.probe_command == "true" else None
     try:
-        wd = Watchdog(cfg, probe=probe)
-    except MemoryUnusable as exc:
+        # Only one at a time may act. A dry run acts on nothing, and runs where
+        # the service has never made its directory.
+        with contextlib.nullcontext() if args.dry_run else exclusive(cfg.state_dir):
+            wd = Watchdog(cfg, probe=probe)
+            return _once(wd, args.dry_run) if args.once else wd.run()
+    except (MemoryUnusable, RootUnusable) as exc:
         raise SystemExit(str(exc)) from exc
-    if args.once:
-        try:
-            decision = wd.sweep(dry_run=args.dry_run)
-        except MemoryUnusable as exc:
-            raise SystemExit(str(exc)) from exc
-        # A single sweep exits non-zero for the same reasons the daemon would
-        # restart itself. Without this, `--once` reports success having found
-        # nothing -- which is exactly what a wrong community, an unreachable
-        # switch or a dead key produces, and it is the check the role's verify
-        # step and the README's pre-enable gate both lean on.
-        if decision.unhealthy:
-            log = logging.getLogger("fleet_watchdog")
-            log.error("sweep is unhealthy: %s", decision.unhealthy)
-            return 1
-        return 0
-    if args.dry_run:
-        raise SystemExit("--dry-run needs --once")
-    return wd.run()
+
+
+def _once(wd: Watchdog, dry_run: bool) -> int:
+    if not dry_run:
+        wd.stop_on_signals()
+    decision = wd.sweep(dry_run=dry_run)
+    # A single sweep exits non-zero for the same reasons the daemon would
+    # restart itself. Without this, `--once` reports success having found
+    # nothing -- which is exactly what a wrong community, an unreachable
+    # switch or a dead key produces, and it is the check the role's verify
+    # step and the README's pre-enable gate both lean on.
+    if decision.unhealthy:
+        logging.getLogger("fleet_watchdog").error("sweep is unhealthy: %s", decision.unhealthy)
+        return 1
+    return 0

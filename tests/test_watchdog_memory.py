@@ -16,15 +16,22 @@ GIVEN_UP = make_board(1, 7, "10.21")
 
 def states():
     return {
-        OURS: BoardState(answered=True, unanswered_cycles=1, camera_cycles=2),
-        GIVEN_UP: BoardState(answered=False, unanswered_cycles=3),
+        OURS: BoardState(answered=True, started=1_700_000_000, unanswered_cycles=1, camera_cycles=2),
+        GIVEN_UP: BoardState(answered=False, switched_off=True, unanswered_cycles=3, recovery_attempts=1),
         make_board(2, 9, "10.21"): BoardState(consecutive_failures=5),
     }
 
 
 def entry(**changes):
-    good = {"switch": 2, "port": 44, "answered": True, "unanswered_cycles": 0, "camera_cycles": 0}
+    good = {"switch": 2, "port": 44, "answered": True, "switched_off": False, "started": None,
+            "unanswered_cycles": 0, "camera_cycles": 0, "recovery_attempts": 0}
     return {**good, **changes}
+
+
+def test_the_entry_below_is_one_that_is_accepted(tmp_path):
+    """Else every refusal of a changed one would prove nothing."""
+    (tmp_path / memory.FILE_NAME).write_text(json.dumps({"version": 1, "ports": [entry()]}))
+    assert memory.load(str(tmp_path), "10.21") == {OURS: BoardState(answered=True)}
 
 
 def test_a_missing_file_is_an_empty_memory(tmp_path):
@@ -42,8 +49,8 @@ def test_what_is_saved_is_what_is_loaded(tmp_path):
     clock starts again with the machine."""
     memory.save(str(tmp_path), memory.render(states()))
     assert memory.load(str(tmp_path), "10.21") == {
-        OURS: BoardState(answered=True, unanswered_cycles=1, camera_cycles=2),
-        GIVEN_UP: BoardState(answered=False, unanswered_cycles=3),
+        OURS: BoardState(answered=True, started=1_700_000_000, unanswered_cycles=1, camera_cycles=2),
+        GIVEN_UP: BoardState(answered=False, switched_off=True, unanswered_cycles=3, recovery_attempts=1),
     }
 
 
@@ -86,6 +93,9 @@ def test_a_directory_that_is_not_there_cannot_be_written(tmp_path):
     json.dumps({"version": 1, "ports": [entry(camera_cycles=True)]}),
     json.dumps({"version": 1, "ports": [entry(camera_cycles=-1)]}),
     json.dumps({"version": 1, "ports": [entry(port="44")]}),
+    json.dumps({"version": 1, "ports": [entry(switched_off=0)]}),
+    json.dumps({"version": 1, "ports": [entry(started=1.5)]}),
+    json.dumps({"version": 1, "ports": [entry(recovery_attempts=None)]}),
     json.dumps({"version": 1, "ports": [entry(colour="red")]}),
     json.dumps({"version": 1, "ports": [entry(), entry()]}),
 ])
@@ -101,3 +111,12 @@ def test_a_file_that_cannot_be_read_is_refused(tmp_path):
     (tmp_path / memory.FILE_NAME).mkdir()
     with pytest.raises(MemoryUnusable, match="cannot read"):
         memory.load(str(tmp_path), "10.21")
+
+
+def test_only_one_service_at_a_time_has_the_memory(tmp_path):
+    with memory.exclusive(str(tmp_path)):
+        with pytest.raises(MemoryUnusable, match="already running"):
+            with memory.exclusive(str(tmp_path)):
+                pass
+    with memory.exclusive(str(tmp_path)):
+        pass

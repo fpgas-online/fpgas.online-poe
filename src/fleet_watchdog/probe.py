@@ -11,8 +11,11 @@ itself when it does not. Nothing on the gateway is asked.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import re
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable
 
@@ -38,6 +41,19 @@ ACTIVE_STATES = frozenset({
     "active", "reloading", "inactive", "failed", "activating", "deactivating",
     "maintenance", "refreshing",
 })
+
+
+# What ssh says when the board's ssh server was there and did not let us in, or
+# hung up on us. That is no dead board: after an update of the root a running
+# one cannot read its authorized_keys, or start the program for a new login.
+_REFUSED = re.compile(
+    r"Permission denied|Too many authentication failures|Connection (closed|reset) by|closed by remote host"
+)
+# ssh's own words for a connection that was never made.
+_NOT_CONNECTED = "ssh: connect to host"
+# Every board boots the same root and so has the same host key. Another key is
+# another machine.
+_FOREIGN = re.compile(r"Host key verification failed|HOST IDENTIFICATION HAS CHANGED")
 
 
 class CameraUnreadable(Exception):
@@ -76,6 +92,7 @@ class SshProbe:
         # handles completes the TCP handshake and then never finishes the SSH
         # banner, so ConnectTimeout alone never fires.
         problem = None
+        refused = foreign = False
         try:
             proc = subprocess.run(
                 self.command(board),
@@ -88,12 +105,22 @@ class SshProbe:
             stdout = (exc.stdout or b"").decode(errors="replace")
             problem = f"timed out after {self.cfg.ssh_timeout + 10:.0f}s"
         except OSError as exc:
-            return _failed(board, f"could not run ssh: {exc}")
+            return _failed(board, f"could not run ssh: {exc}", internal=True)
         else:
             stdout = proc.stdout
+            if proc.returncode < 0:
+                # A stop of the service, or this host out of memory. Not the board.
+                return _failed(board, f"ssh was ended by signal {-proc.returncode}", internal=True)
             if proc.returncode != 0:
                 problem = _tidy(proc.stderr or proc.stdout) or f"exit {proc.returncode}"
-        return parse_output(board, stdout, problem)
+                foreign = bool(_FOREIGN.search(proc.stderr))
+                # 255 is ssh's own; anything else is the command's, so we were in.
+                refused = not foreign and (
+                    0 < proc.returncode < 255
+                    or bool(_REFUSED.search(proc.stderr)) and _NOT_CONNECTED not in proc.stderr
+                )
+        obs = parse_output(board, stdout, problem)
+        return obs if obs.ok else dataclasses.replace(obs, refused=refused, foreign=foreign)
 
 
 def parse_output(board: Board, stdout: str, problem: str | None = None) -> Observation:
@@ -164,13 +191,29 @@ def _tidy(text: str) -> str:
 
 
 def probe_all(
-    probe: Callable[[Board], Observation], boards: Iterable[Board], concurrency: int
+    probe: Callable[[Board], Observation],
+    boards: Iterable[Board],
+    concurrency: int,
+    stopping: Callable[[], bool] = lambda: False,
+    wall: Callable[[], float] = time.time,
 ) -> list[Observation]:
     """Probe every board in parallel. One board's explosion is that board's
-    failure, never the sweep's."""
+    failure, never the sweep's. Once the service is asked to stop, the boards
+    whose turn has not come are left out."""
     boards = list(boards)
     if not boards:
         return []
+
+    def timed(board: Board) -> Observation | None:
+        if stopping():
+            return None
+        # Before, not after: rather a start that seems too early than one that
+        # seems to come after an update of the root it did not.
+        asked = wall()
+        obs = guarded(board)
+        if obs is None or obs.uptime_s is None:
+            return obs
+        return dataclasses.replace(obs, started=asked - obs.uptime_s)
 
     def guarded(board: Board) -> Observation:
         try:
@@ -187,4 +230,4 @@ def probe_all(
             )
 
     with ThreadPoolExecutor(max(1, min(concurrency, len(boards)))) as pool:
-        return list(pool.map(guarded, boards))
+        return [obs for obs in pool.map(timed, boards) if obs is not None]
