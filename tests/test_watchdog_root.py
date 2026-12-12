@@ -230,6 +230,14 @@ def test_a_board_that_refuses_our_login_runs_and_is_never_restarted(marker):
         assert board == OLD and "Permission denied" in why and "last update" not in why
 
 
+def test_a_board_that_refuses_in_between_is_not_silent_twice_in_a_row():
+    st = ours()
+    for seen in silent, refusing, silent:
+        assert decide([seen(OLD), *rest()], st, CFG, 0.0, first_sweep=False).cycles == ()
+    d = decide([silent(OLD), *rest()], st, CFG, 0.0, first_sweep=False)
+    assert d.cycles == ((OLD, Reason.UNREACHABLE),)
+
+
 def test_a_boards_start_is_remembered_once_and_not_rewritten_each_sweep():
     st = {}
     decide([ok(OLD, started=WALL + 0.7)], st, CFG, 0.0, first_sweep=True)

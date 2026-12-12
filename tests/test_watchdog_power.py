@@ -283,6 +283,26 @@ def test_a_record_of_a_port_that_is_on_is_struck_out(build, tmp_path, settings):
     assert switch.off == {DEAD.port}
 
 
+def test_a_port_that_cannot_be_read_is_not_taken_for_on(build, tmp_path):
+    """Struck out on a lost answer, the record would leave our port off for good."""
+    switch = ports()
+    switch.off.add(DEAD.port)
+    wd = build(switch, probe=ok)
+    wd.states[DEAD].switched_off = True
+    real, lost = switch.get_poe, [OSError("no answer")]
+
+    def get_poe():
+        if lost:
+            raise lost.pop()
+        return real()
+
+    switch.get_poe = get_poe
+    wd.sweep()
+    assert lost == []
+    assert switch.off == set()
+    assert on_disk(tmp_path)[DEAD].switched_off is False
+
+
 def test_a_dry_run_does_not_strike_the_record_or_call_the_port_off(build, caplog):
     wd = build(ports(), probe=ok)
     wd.states[DEAD].switched_off = True

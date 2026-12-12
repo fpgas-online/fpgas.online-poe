@@ -284,8 +284,8 @@ Safety behaviour worth knowing before running it:
   service exits, so that systemd shows it.
 - It leaves a port off that a person switched off, up to the moment it cuts the power and from the moment the switch
   confirms its "on". Two cases remain. An "off" by a person during the 30 seconds in between is undone. And if the
-  service was killed, or the switch stopped answering, after the "on" and before that was written down, one later "off"
-  by a person may be undone once.
+  service was killed, or the switch stopped answering, in the moment between what it did and what it had written down
+  (just before its "off", or just after its "on"), one later "off" by a person may be undone once.
 - Asked to stop, it finishes the power cycle it is in, up to the "on", and starts no other.
 - `exclude` (a switch's index to a list of its ports, empty by default) makes it ignore ports altogether. It is for the
   setup port, where people flash EEPROMs and a power cycle would spoil one. The one thing it still does there is to switch
