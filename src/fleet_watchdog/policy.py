@@ -98,8 +98,9 @@ class Decision:
     # no counting, and no board's silence is a failure.
     hold: str | None = None
     hold_alarm: bool = False
-    # Boards that run on from before the last update of the root, on purpose,
-    # and what they can no longer do. Never restarted, in no breaker.
+    # Boards that run, but refuse our login, or run on from before the last
+    # update of the root and lost something by it. Never restarted. Too many of
+    # them are a fault of the service, like too many that do not answer.
     stale: tuple[tuple[Board, str], ...] = ()
     # Switches on which too much fails at once to be the boards' fault, with
     # what fails. The rest of the service goes on.
@@ -322,12 +323,15 @@ def decide(
         for o in observations if o.foreign or not states[o.board].answered
     )
     # A board that runs on from before the last update, when all the others have
-    # rebooted, was told to. Its files are stale, so that it refuses our login
-    # or has lost its camera says nothing; only silence does.
+    # rebooted, was told to. Its files are stale, so that it has lost its camera
+    # says nothing. And a board that refuses our login runs, whatever root it
+    # has: only silence is a reason to restart it.
     stale = [
         o for o in ours
-        if runs_old_root(states[o.board], root)
-        and (o.refused or (o.login_worked and not o.ok) or o.camera is Camera.NO_VIDEO)
+        if o.refused or (
+            runs_old_root(states[o.board], root)
+            and ((o.login_worked and not o.ok) or o.camera is Camera.NO_VIDEO)
+        )
     ]
     not_judged = {o.board for o in stale}
     judged = [o for o in ours if o.board not in not_judged]
@@ -369,7 +373,7 @@ def decide(
         internal_errors=sum(1 for o in observations if o.internal),
         hold=root.hold,
         hold_alarm=root.alarm,
-        stale=tuple((o.board, _what_is_stale(o, root)) for o in stale),
+        stale=tuple((o.board, _what_is_stale(o, states[o.board], root)) for o in stale),
         cameras=len(cameras),
         dark=tuple(dark),
         camera_breaker=camera_breaker,
@@ -404,17 +408,19 @@ def decide(
     # all look exactly like a dead fleet from here. The counts start again, or
     # the first sweep after the cause is gone would restart every board that is
     # not back yet.
-    if _mostly_failing(len(failed), len(judged), cfg):
+    bad = [o.board for o in (*failed, *stale)]
+    if _mostly_failing(len(bad), len(ours), cfg):
         start_counting_again([*(o.board for o in failed), *dark])
         return replace(
             seen,
             breaker_tripped=True,
-            unhealthy=f"circuit breaker: {len(failed)} of {len(judged)} boards failed",
+            unhealthy=f"circuit breaker: {len(bad)} of {len(ours)} boards failed "
+                      f"({len(failed)} do not answer, {len(stale)} refuse our login or run an old root)",
         )
 
     # The same for one switch: its trunk, or its network, not its boards.
     held = _switches_failing(
-        [o.board for o in failed], [o.board for o in judged], cfg, "boards do not answer"
+        bad, [o.board for o in ours], cfg, "boards do not answer or refuse our login"
     )
     start_counting_again(b for b in [*(o.board for o in failed), *dark] if b.switch in held)
     seen = replace(seen, held_switches=tuple(held.items()))
@@ -456,10 +462,17 @@ def decide(
     )
 
 
-def _what_is_stale(obs: Observation, root: Root) -> str:
-    what = "its camera sends no video" if obs.ok else f"it refuses our login or cannot run our command: {obs.error}"
-    why = "the fleet's reboots are held by the inhibit file" if root.inhibited else "its reboot was held, or is still to come"
-    return f"it runs on from before the last update of the root ({why}), so it is not restarted. Now {what}"
+def _what_is_stale(obs: Observation, state: BoardState, root: Root) -> str:
+    if obs.refused:
+        what = "refuses our login or cannot run our command"
+    else:
+        what = "sends no video" if obs.ok else "does not say how its camera is"
+    why = ""
+    if runs_old_root(state, root):
+        held = "the fleet's reboots are held by the inhibit file" if root.inhibited else "its reboot was held, or is still to come"
+        why = f" It runs on from before the last update of the root: {held}."
+    detail = obs.camera_detail if obs.ok else obs.error
+    return f"runs, so it is not restarted, but {what}.{why} It says: {detail}"
 
 
 def _stranger(state: BoardState, obs: Observation) -> str:

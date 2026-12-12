@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -417,6 +418,8 @@ def wait_until_off(wd):
 
 def test_sigterm_between_two_sweeps_ends_the_service(program):
     service = program("sweep: ")
+    time.sleep(3)  # its last line is written before the wait: let it get there
+    assert service.poll() is None
     service.send_signal(signal.SIGTERM)
     assert service.wait(20) == 0
 

@@ -177,7 +177,7 @@ def test_the_limits_of_the_breaker_hold_for_each_switch():
     obs = [dead(first[0])] + [ok(b) for b in first[1:]] + [dead(b) for b in second]
     for i in range(3):
         d = decide(obs, st, cfg(), NOW + 300 * i, first_sweep=False)
-    assert d.held_switches == ((2, "18 of 18 boards do not answer"),)
+    assert d.held_switches == ((2, "18 of 18 boards do not answer or refuse our login"),)
     assert (d.breaker_tripped, d.unhealthy) == (False, None)
     assert d.cycles == ((first[0], Reason.UNREACHABLE),)  # the other switch goes on
 

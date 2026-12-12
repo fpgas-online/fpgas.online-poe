@@ -160,10 +160,44 @@ def test_a_board_on_the_old_root_that_refuses_is_reported_and_never_restarted(in
         assert ("inhibit" in why) is inhibited
 
 
-def test_many_held_boards_do_not_trip_the_breaker():
-    st = ours(started=WALL - DAY)
-    d = decide([refusing(b) for b in BOARDS], st, CFG, 0.0, first_sweep=False, root=Root(generation=WALL - 7200))
-    assert (d.breaker_tripped, d.unhealthy, len(d.stale)) == (False, None, 6)
+@pytest.mark.parametrize("started", [WALL - DAY, WALL - 600])
+def test_many_boards_that_refuse_or_are_held_are_a_fault_of_the_service(started):
+    """An update of the root that breaks our key must not look healthy."""
+    st = ours(started=started)
+    marker = Root(generation=WALL - 7200)
+    d = decide([refusing(b) for b in BOARDS], st, CFG, 0.0, first_sweep=False, root=marker)
+    assert "6 of 6" in d.unhealthy
+    assert (d.breaker_tripped, d.cycles, len(d.stale)) == (True, (), 6)
+    half = [refusing(b) for b in BOARDS[:3]] + [ok(b) for b in BOARDS[3:]]
+    assert decide(half, st, CFG, 0.0, first_sweep=False, root=marker).unhealthy is None
+
+
+def test_silent_and_refusing_boards_count_together():
+    st = ours(consecutive_failures=9)
+    seen = [silent(b) for b in BOARDS[:2]] + [refusing(b) for b in BOARDS[2:4]] + [ok(b) for b in BOARDS[4:]]
+    d = decide(seen, st, CFG, 0.0, first_sweep=False)
+    assert "4 of 6" in d.unhealthy
+    assert d.cycles == ()
+
+
+def test_refusing_boards_count_in_the_limits_of_their_switch():
+    other = [make_board(1, port, "10.21") for port in range(1, 21)]
+    st = {**ours(consecutive_failures=9), **{b: BoardState(answered=True) for b in other}}
+    seen = [silent(b) for b in BOARDS[:2]] + [refusing(b) for b in BOARDS[2:]] + [ok(b) for b in other]
+    d = decide(seen, st, CFG, 0.0, first_sweep=False)
+    assert d.held_switches == ((2, "6 of 6 boards do not answer or refuse our login"),)
+    assert (d.cycles, d.unhealthy) == ((), None)
+
+
+def test_a_board_on_the_old_root_whose_camera_cannot_be_read_is_held():
+    st = ours()
+    seen = Observation(board=OLD, ok=False, uptime_s=float(DAY), started=WALL - DAY, error="odd state", internal=True)
+    d = decide([seen, *rest()], st, CFG, 0.0, first_sweep=False, root=Root(generation=WALL - 7200))
+    [(board, why)] = d.stale
+    assert board == OLD and "odd state" in why
+    assert (d.failed, d.cycles) == (0, ())
+    d = decide([seen, *rest()], st, CFG, 0.0, first_sweep=False, root=Root(generation=WALL - 2 * DAY))
+    assert (d.stale, d.failed) == ((), 1)  # the present root: a fault of our own
 
 
 def test_a_board_on_the_old_root_whose_camera_went_dark_is_not_restarted():
@@ -185,11 +219,15 @@ def test_a_board_on_the_old_root_that_is_silent_is_restarted():
     assert d.stale == ()
 
 
-def test_a_board_on_the_present_root_that_refuses_is_restarted():
+@pytest.mark.parametrize("marker", [Root(), Root(generation=WALL - 7200)])
+def test_a_board_that_refuses_our_login_runs_and_is_never_restarted(marker):
+    """Whatever root it has: an update can also be published without a marker."""
     st = ours()
-    for _ in range(2):
-        d = decide([refusing(OLD), *rest()], st, CFG, 0.0, first_sweep=False, root=Root(generation=WALL - 7200))
-    assert d.cycles == ((OLD, Reason.UNREACHABLE),)
+    for _ in range(20):
+        d = decide([refusing(OLD), *rest()], st, CFG, 0.0, first_sweep=False, root=marker)
+        assert (d.cycles, d.waiting, d.failed, d.attention, d.unhealthy) == ((), (), 0, (), None)
+        [(board, why)] = d.stale
+        assert board == OLD and "Permission denied" in why and "last update" not in why
 
 
 def test_a_boards_start_is_remembered_once_and_not_rewritten_each_sweep():
@@ -273,7 +311,7 @@ def test_the_start_of_a_board_is_its_uptime_before_now(service):
 
 
 def test_a_board_this_service_restarted_runs_the_present_root(service, root):
-    """Else one that then refuses our login would pass for a held one."""
+    """Else its camera would never be looked at again."""
     root(generation=line(7200))
     service.states[OLD].started = WALL - DAY
     service.sweep()
@@ -281,15 +319,33 @@ def test_a_board_this_service_restarted_runs_the_present_root(service, root):
     assert service.states[OLD].started == WALL
 
 
-def test_a_held_board_that_answers_at_the_last_look_is_left_alone(service, root):
-    root(generation=line(7200))
-    service.states[OLD].started = WALL - DAY
+def test_a_board_that_refuses_at_the_last_look_is_left_alone(service):
     service.probe = refusing
     service.cycle(OLD, Reason.UNREACHABLE)
     assert service.fake[2].log == []
-    service.states[OLD].started = WALL - 60
-    service.cycle(OLD, Reason.UNREACHABLE)
-    assert service.fake[2].log != []
+
+
+def test_boards_that_refuse_are_named_every_sweep(service, root, caplog):
+    """One line each; one line for all where most of them do, or in a hold."""
+    def messages():
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            service.sweep()
+        return [r.message for r in caplog.records if "sw2/p3" in r.message]
+
+    service.fake[2].detect[6] = PoEDetect.DELIVERING
+    few = BOARDS[2:4]
+    service.probe = lambda b: refusing(b) if b in few else ok(b)
+    for _ in range(3):
+        [one] = messages()
+        assert "Permission denied" in one and "sw2/p4" not in one
+    service.probe = refusing
+    for _ in range(3):
+        [one] = messages()
+        assert "sw2/p4" in one
+    root(update_lock=line(60))
+    [one] = messages()
+    assert "sw2/p4" in one
 
 
 def test_the_service_stops_without_the_boards_root(service, tmp_path, caplog):

@@ -198,6 +198,7 @@ board's uptime and the state of its `fpgas-cam.service`.
 | What it finds | What it does |
 |---------------|--------------|
 | A board of ours does not answer | Restarts it after `fail_threshold` sweeps in a row, at most `max_recovery_attempts` times, then gives it up and reports it every sweep |
+| The board's ssh server answers, but refuses our login or cannot run our command | Reports it every sweep; never restarts it: it runs |
 | A powered port on which our login has never worked, or that was given up | Reports it every sweep; never restarts it |
 | The board answers, has a camera and sends no video | Restarts it after `camera_fail_threshold` sweeps in a row, at most `max_camera_cycles` times, then reports it every sweep until video is back |
 | No camera, or no camera package | Nothing: healthy |
@@ -226,8 +227,9 @@ the service reads what [nfsroot-watchdog](https://github.com/fpgas-online/nfsroo
 - While there is an update lock, nothing is restarted, no PoE fault is cleared, and failures are not counted. A lock
   older than 24 hours is a stuck update: still no restart, but an error in the journal.
 - The same holds for `root_update_hold` seconds (one hour by default) after the update.
-- After that, a board that started before the update and refuses our login, or has lost its camera, was held back on
-  purpose. It is reported every sweep and never restarted. One that does not answer at all is restarted as usual.
+- After that, a board that started before the update and has lost its camera was held back on purpose. It is reported
+  every sweep and never restarted, like every board that refuses our login. One that does not answer at all is restarted
+  as usual.
 - A lock or a marker that cannot be read or understood holds everything, with an error in the journal.
 
 ### The camera
@@ -264,8 +266,8 @@ and that is exactly the board worth rescuing.
 Safety behaviour worth knowing before running it:
 
 - The first sweep after any start restarts no board.
-- If at least `breaker_min_failures` of our boards do not answer and they are more than
-  `breaker_fraction` of them, it restarts nothing and logs an error.
+- If at least `breaker_min_failures` of our boards do not answer, refuse our login or are held on an old root, and they
+  are more than `breaker_fraction` of them, it restarts nothing, logs an error, and the sweep counts as failed.
   Most of the fleet failing at once usually means the watchdog is broken, not
   the fleet. The same limits hold for each switch by itself: then nothing on that switch is restarted, and the others
   go on. The counts of failures start again, so that boards which come back one by one afterwards are not restarted.
@@ -280,6 +282,10 @@ Safety behaviour worth knowing before running it:
   restarted is not restarted again in that time.
 - When the login works on no port at all, the sweep counts as failed; after `unhealthy_exit_after` of them in a row the
   service exits, so that systemd shows it.
+- It leaves a port off that a person switched off, up to the moment it cuts the power and from the moment the switch
+  confirms its "on". Two cases remain. An "off" by a person during the 30 seconds in between is undone. And if the
+  service was killed, or the switch stopped answering, after the "on" and before that was written down, one later "off"
+  by a person may be undone once.
 - Asked to stop, it finishes the power cycle it is in, up to the "on", and starts no other.
 - `exclude` (a switch's index to a list of its ports, empty by default) makes it ignore ports altogether. It is for the
   setup port, where people flash EEPROMs and a power cycle would spoil one. The one thing it still does there is to switch

@@ -39,7 +39,6 @@ from .policy import (
     boards_without_power,
     decide,
     ports_to_recover,
-    runs_old_root,
 )
 from .probe import SshProbe, probe_all
 from .root import Root, RootUnusable, read_root
@@ -61,7 +60,7 @@ def _summarise(boards: list[Board]) -> str:
 def _still_so(obs: Observation, reason: Reason) -> bool:
     if reason is Reason.CAMERA:
         return obs.ok and obs.camera is Camera.NO_VIDEO
-    return not (obs.login_worked or obs.internal or obs.foreign)
+    return not (obs.login_worked or obs.refused or obs.internal or obs.foreign)
 
 
 class Watchdog:
@@ -192,13 +191,27 @@ class Watchdog:
 
     def switch_on_what_was_left_off(self, dry_run: bool) -> None:
         """Before anything else, whatever else is wrong: a port this service
-        switched off is never left off. Also one that is excluded by now."""
+        switched off is never left off. Also one that is excluded by now.
+
+        One that is on has been seen on again, and the record is struck out:
+        kept, it would undo the next "off" by a person."""
         for board in [b for b, state in self.states.items() if state.switched_off]:
-            if dry_run:
+            if self.is_on(board):
+                if not dry_run:
+                    self.note(board, switched_off=False)
+            elif dry_run:
                 log.warning("%s was left off by this service; would switch it on", board)
             elif self.switch_on(board):
                 self.states[board].last_cycle = self.clock()
                 log.warning("%s was left off by this service; switched it on", board)
+
+    def is_on(self, board: Board) -> bool:
+        try:
+            rows = self.switch(board.switch).get_poe()
+        except Exception as exc:  # noqa: BLE001 - not known is not on
+            log.error("%s cannot be read: %s", board, exc)
+            return False
+        return any(p.port == board.port and p.admin_enabled for p in rows)
 
     def read_root(self) -> Root:
         return read_root(self.cfg.nfs_root, self.wall(), self.cfg.root_update_hold)
@@ -209,7 +222,17 @@ class Watchdog:
         The sweep that decided it can be minutes old. Since then the board may
         have come back, somebody may have switched its port off, or an update
         of the root may have begun. `reason` is None for a PoE fault.
+
+        The port comes last: a silent board takes half a minute to ask, and a
+        person can switch the port off meanwhile.
         """
+        if reason is not None:
+            seen = probe_all(self.probe, [board], 1, lambda: self._shutdown, self.wall)
+            if seen and not _still_so(seen[0], reason):
+                return "it is not so any more"
+        hold = self.read_root().hold
+        if hold:
+            return hold
         port = next((p for p in self.switch(board.switch).get_poe() if p.port == board.port), None)
         if port is None:
             return "the switch does not list the port"
@@ -218,17 +241,8 @@ class Watchdog:
         if reason is None:
             if port.detect is not PoEDetect.FAULT:
                 return "the PoE fault is gone"
-        else:
-            if port.detect is not PoEDetect.DELIVERING:
-                return f"the port gives no power any more ({port.detect.value})"
-            seen = probe_all(self.probe, [board], 1, lambda: self._shutdown, self.wall)
-            if seen and not _still_so(seen[0], reason):
-                return "it is not so any more"
-        root = self.read_root()
-        if root.hold:
-            return root.hold
-        if reason is not None and seen and seen[0].refused and runs_old_root(self.states[board], root):
-            return "its ssh server answers, and it runs an old root"
+        elif port.detect is not PoEDetect.DELIVERING:
+            return f"the port gives no power any more ({port.detect.value})"
         if self._shutdown:
             return "this service was asked to stop"
         return None
@@ -284,19 +298,22 @@ class Watchdog:
             board, state.recovery_attempts, self.cfg.max_recovery_attempts,
         )
         try:
-            clear_fault(self.switch(board.switch), board.port, **self._waits())
+            clear_fault(self.switch(board.switch), board.port, **self._waits(board))
             log.warning("%s PoE fault cleared: port back in service", board)
         except Exception as exc:  # noqa: BLE001 - one port must not end the sweep
             log.error("%s clearing its PoE fault failed: %s", board, exc)
         finally:
             # Whether or not it worked, the port is on again, and has the boot
-            # grace before anything else touches it.
+            # grace before anything else touches it. No second "on" after the
+            # first: a person may have switched the port off since.
             state.last_cycle = self.clock()
-            self.switch_on(board)
+            if state.switched_off:
+                self.switch_on(board)
         return True
 
-    def _waits(self) -> dict:
+    def _waits(self, board: Board) -> dict:
         return {
+            "on_again": lambda: self.note(board, switched_off=False),
             "sleep": self.sleep,
             "wait": self.wait,
             "stopping": lambda: self._shutdown,
@@ -427,17 +444,15 @@ class Watchdog:
                 log.error("camera breaker for switch %d: %s; restarting no board there for its camera.", switch, what)
         if decision.breaker_tripped:
             log.error(
-                "circuit breaker: %d of %d boards failed; cycling nothing. "
-                "Suspect the watchdog, not the fleet: key, user, routing, switch "
-                "or the NFS root host key.",
-                decision.failed, decision.ours - len(decision.stale),
+                "%s; cycling nothing. Suspect the watchdog, not the fleet: key, "
+                "user, routing, switch or the NFS root host key.",
+                decision.unhealthy,
             )
             # One line rather than one per board: under a breaker every board
             # is failing, and 35 warnings a sweep buries the breaker itself.
-            log.error(
-                "circuit breaker: failing boards: %s",
-                _summarise([o.board for o in observations if not o.ok and o.board not in strangers and o.board not in stale]),
-            )
+            failing = [o.board for o in observations if not o.ok and o.board not in strangers and o.board not in stale]
+            if failing:
+                log.error("circuit breaker: failing boards: %s", _summarise(failing))
 
         if decision.camera_breaker:
             log.error(
@@ -453,8 +468,15 @@ class Watchdog:
                 "%s waits for a later sweep (%s): %d power cycles are enough for one",
                 board, reason.value, self.cfg.max_cycles_per_sweep,
             )
-        for board, why in decision.stale:
-            log.warning("%s %s", board, why)
+        if decision.stale and (decision.hold or decision.breaker_tripped):
+            # Again one line, as it can be all of them; but with every name.
+            log.warning(
+                "%d board(s) run, but refuse our login or lost their camera: %s",
+                len(stale), ", ".join(f"sw{b.switch}/p{b.port}" for b, _ in decision.stale),
+            )
+        else:
+            for board, why in decision.stale:
+                log.warning("%s %s", board, why)
         without_power = boards_without_power(snapshots, self.states)
         if without_power:
             log.warning("%d board(s) of ours without power:", len(without_power))
@@ -505,21 +527,19 @@ class Watchdog:
             count="camera_cycles" if reason is Reason.CAMERA else "unanswered_cycles",
         )
         state = self.states[board]
-        restored = False
         try:
             cycle_port(
-                self.switch(board.switch), board.port, self.cfg.poe_off_seconds, **self._waits()
+                self.switch(board.switch), board.port, self.cfg.poe_off_seconds, **self._waits(board)
             )
             # Whatever runs on it now started just now, from the present root.
             state.started = int(self.wall())
         except Exception as exc:  # noqa: BLE001 - includes CycleError
             log.error("%s cycle failed: %s", board, exc)
-            restored = True
         finally:
             # The grace starts whether or not the cycle completed. A port that
             # failed to come back must not be hammered every sweep either.
             state.last_cycle = self.clock()
-            if self.switch_on(board) and restored:
+            if state.switched_off and self.switch_on(board):
                 log.error("%s power restored after the failed cycle", board)
 
     # -- the loop ---------------------------------------------------------

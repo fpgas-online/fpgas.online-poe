@@ -65,6 +65,7 @@ def cycle_port(
     *,
     is_off: frozenset[PoEDetect] = _NOT_SUPPLYING,
     is_back: frozenset[PoEDetect] = frozenset({PoEDetect.DELIVERING}),
+    on_again: Callable[[], object] = lambda: None,
     sleep: Callable[[float], object] = time.sleep,
     wait: Callable[[float], object] | None = None,
     stopping: Callable[[], bool] = lambda: False,
@@ -75,7 +76,8 @@ def cycle_port(
 ) -> None:
     """Power-cycle one port. Raises CycleError if either transition fails.
 
-    Whatever it raises, the port may be off: the caller switches it on.
+    `on_again` is called as soon as the switch reads the port back as on. Until
+    then, whatever this raises, the port may be off: the caller switches it on.
     """
     sw.set_poe(port, False)
     _wait_for(
@@ -84,6 +86,7 @@ def cycle_port(
     )
     sleep(off_seconds)
     sw.set_poe(port, True)
+    on_again()
     _wait_for(
         sw, port, is_back, on_timeout, poll,
         wait or sleep, clock, f"PoE port {port} did not come back within {on_timeout:.0f}s",

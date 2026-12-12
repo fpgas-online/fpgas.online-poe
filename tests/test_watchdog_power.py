@@ -217,7 +217,79 @@ def test_a_reading_that_fails_does_not_end_a_power_cycle(build):
     switch.get_poe = flaky
     wd.sweep()
     assert state["failed"] and 30.0 in slept
-    assert switch.log == [(1, False), (1, True), (1, True)]
+    assert switch.log == [(1, False), (1, True)]
+
+
+# -- a person's "off" is not undone -----------------------------------------
+
+
+@pytest.mark.parametrize("board,faulted", [(DEAD, False), (FAULTED, True)])
+def test_an_off_by_a_person_after_our_on_stays(build, tmp_path, caplog, board, faulted):
+    """The wait for the board to draw power is a minute long."""
+    switch = ports(faulted)
+    wd = due(build(switch))
+    if faulted:
+        wd.probe = ok
+    wd.poe_timeouts = PoeCycleTimeouts(5.0, 5.0, 0.0)
+    recorded = []
+
+    def wait(seconds):
+        recorded.append(on_disk(tmp_path)[board].switched_off)
+        switch.off.add(board.port)
+        wd._shutdown = len(recorded) == 3
+
+    wd.sleep = lambda s: switch.detect.update({board.port: PoEDetect.FAULT})
+    wd.wait = wait
+    wd.sweep()
+    assert recorded == [False] * 3
+    assert switch.log == [(board.port, False), (board.port, True)]
+    assert switch.off == {board.port}
+
+
+def test_an_off_by_a_person_during_the_last_look_stays(build, caplog):
+    """A silent board takes half a minute to ask."""
+    switch = ports()
+    wd = due(build(switch))
+    asked = []
+
+    def probe(board):
+        if board == DEAD:
+            asked.append(board)
+            if len(asked) == 2:
+                switch.off.add(DEAD.port)
+            return silent(board)
+        return ok(board)
+
+    wd.probe = probe
+    with caplog.at_level(logging.WARNING):
+        wd.sweep()
+    assert len(asked) == 2
+    assert switch.log == []
+    assert said(caplog, str(DEAD), "somebody switched the port off")
+
+
+@pytest.mark.parametrize("settings", [{}, {"exclude": {2: frozenset({DEAD.port})}}])
+def test_a_record_of_a_port_that_is_on_is_struck_out(build, tmp_path, settings):
+    """The "off" never reached the switch, or the "on" was not read back. Kept,
+    the record would undo a later "off" by a person."""
+    switch = ports()
+    wd = build(switch, probe=ok, **settings)
+    wd.states[DEAD].switched_off = True
+    wd.sweep()
+    assert switch.log == []
+    assert on_disk(tmp_path)[DEAD].switched_off is False
+    switch.off.add(DEAD.port)
+    wd.sweep()
+    assert switch.off == {DEAD.port}
+
+
+def test_a_dry_run_does_not_strike_the_record_or_call_the_port_off(build, caplog):
+    wd = build(ports(), probe=ok)
+    wd.states[DEAD].switched_off = True
+    with caplog.at_level(logging.WARNING):
+        wd.sweep(dry_run=True)
+    assert wd.states[DEAD].switched_off is True
+    assert not said(caplog, "was left off")
 
 
 # -- the last look before the power is cut ----------------------------------
@@ -293,7 +365,7 @@ def test_a_stop_in_the_dwell_finishes_that_cycle_and_starts_no_other(build, tmp_
     wd.wait = waited.append
     assert len(wd.sweep().cycles) == 2
     assert slept == [30.0]
-    assert switch.log == [(1, False), (1, True), (1, True)]
+    assert switch.log == [(1, False), (1, True)]
     assert waited == []
     assert not any(s.switched_off for s in on_disk(tmp_path).values())
 
