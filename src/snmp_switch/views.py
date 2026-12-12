@@ -17,7 +17,14 @@ from netgear_switch.errors import NetgearSwitchError
 
 from snmp_switch.policy import hold_after, port_policy, release_toggle_claim, seconds_until_toggle_allowed
 from snmp_switch.release import start_release
-from snmp_switch.switches import PoeConfigError, PoeNotABoardPort, PoeRequestError, open_port, requested_port
+from snmp_switch.switches import (
+    PoeConfigError,
+    PoeNotABoardPort,
+    PoeRequestError,
+    PoeSwitchError,
+    open_port,
+    requested_port,
+)
 from switch_setup.plan import hostname
 
 log = logging.getLogger(__name__)
@@ -26,6 +33,10 @@ log = logging.getLogger(__name__)
 # the view gives up and says the port may be off.
 ON_ATTEMPTS = 3
 ON_RETRY_SECONDS = 1
+
+
+# What a visitor is told when the switch library failed: its own text can carry the switch's management address.
+SWITCH_FAILED = 'switch: the switch did not answer, or refused the request; the detail is in the site\'s log'
 
 
 def not_a_board(ref):
@@ -89,8 +100,12 @@ def poe_view(fn=None, *, with_request=False):
             return JsonResponse({'error': str(e)}, status=400)
         except PoeConfigError as e:
             return JsonResponse({'error': str(e)}, status=503)
-        except NetgearSwitchError as e:
-            return JsonResponse({'error': f'switch: {e}'}, status=502)
+        except PoeSwitchError as e:
+            log.exception("the switch could not do what was asked")  # the cause is the exception's chain
+            return JsonResponse({'error': str(e)}, status=502)
+        except NetgearSwitchError:
+            log.exception("the switch library failed")  # its text can name the switch's address: not for a visitor
+            return JsonResponse({'error': SWITCH_FAILED}, status=502)
 
     return wrapper
 
@@ -306,7 +321,7 @@ def power(ref, request, body):
         # nothing is known to have happened: someone may try again at once
         release_toggle_claim(ref)
         log_power(ref, on, request, f'error {type(e).__name__}')
-        if isinstance(e, (NetgearSwitchError, PoeConfigError, PoeRequestError)):
+        if isinstance(e, (NetgearSwitchError, PoeSwitchError, PoeConfigError, PoeRequestError)):
             raise  # poe_view answers these (502, 503, 400)
         log.exception("%s: switching %s failed", ref, "on" if on else "off")
         return JsonResponse({'error': f'switch: the write failed ({type(e).__name__}); try again'}, status=502)
@@ -354,7 +369,7 @@ def link(ref, request, body):
         # the switch did not take it (the library reads it back), or did not answer: someone may try again at once
         release_toggle_claim(ref, kind="link")
         log_link(ref, enabled, request, f'error {type(e).__name__}')
-        if isinstance(e, (NetgearSwitchError, PoeConfigError, PoeRequestError)):
+        if isinstance(e, (NetgearSwitchError, PoeSwitchError, PoeConfigError, PoeRequestError)):
             raise  # poe_view answers these (502, 503, 400)
         log.exception("%s: %s the link failed", ref, "enabling" if enabled else "disabling")
         return JsonResponse({'error': f'switch: the write failed ({type(e).__name__}); try again'}, status=502)

@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from asgiref.sync import async_to_sync
 from netgear_switch import SyncSwitch, get_model
 
-from snmp_switch.utils import mk_params, snmp_get_state, snmp_set_state
+from snmp_switch.utils import SnmpError, mk_params, snmp_get_state, snmp_set_state
 from switch_setup.cli import load_specs
 from switch_setup.plan import SwitchSpec
 
@@ -39,6 +39,12 @@ class PoeConfigError(Exception):
 
 class PoeRequestError(Exception):
     """The request does not identify a configured switch port."""
+
+
+class PoeSwitchError(Exception):
+    """The switch did not do what was asked, or its answer cannot be used. The message is fixed text that may be shown
+    to a visitor: it never carries the switch's own error text (which can name its management address); that is
+    logged where the failure is caught, from the exception this one was raised from."""
 
 
 class PoeNotABoardPort(Exception):
@@ -56,7 +62,8 @@ class LibraryPort:
     def state(self):
         status = next((p for p in self.switch.get_poe() if p.port == self.port), None)
         if status is None:
-            return None
+            raise PoeSwitchError(f"switch: port {self.port} is not listed by the switch as a PoE port; "
+                                 f"its power state is not known")
         return "on" if status.admin_enabled else "off"
 
     def set(self, on):
@@ -78,6 +85,9 @@ class LibraryPort:
         return self.link_state()
 
 
+LEGACY_FAILED = "switch: the switch did not answer, or answered with something that is neither on nor off"
+
+
 @dataclass
 class LegacyPort:
     """One port on the legacy single SNMPv3 switch (utils.py, unchanged)."""
@@ -85,10 +95,16 @@ class LegacyPort:
     params: dict
 
     def state(self):
-        return async_to_sync(snmp_get_state)(**self.params)["state"]
+        try:
+            return async_to_sync(snmp_get_state)(**self.params)["state"]
+        except SnmpError as e:
+            raise PoeSwitchError(LEGACY_FAILED) from e
 
     def set(self, on):
-        return async_to_sync(snmp_set_state)(state="1" if on else "2", **self.params)["state"]
+        try:
+            return async_to_sync(snmp_set_state)(state="1" if on else "2", **self.params)["state"]
+        except SnmpError as e:
+            raise PoeSwitchError(LEGACY_FAILED) from e
 
     def set_link(self, enabled):
         raise PoeConfigError("link control needs the switches file (the per-port-VLAN switches); "

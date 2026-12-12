@@ -1,11 +1,32 @@
 import argparse
 import asyncio
 import os
+import sys
 from pprint import pprint
 
 from pysnmp.hlapi import v3arch
 from pysnmp.proto import rfc1902
 from pysnmp.smi.rfc1902 import ObjectIdentity, ObjectType
+
+
+class SnmpError(Exception):
+    """The switch did not answer, refused the request, or answered with a value that is neither on nor off. The
+    message says why, and may name the switch's address: it is for the log, not for a visitor."""
+
+
+STATES = {1: 'on', 2: 'off'}
+
+
+def read_state(what, errorIndication, errorStatus, errorIndex, varBinds):
+    """'on' or 'off' from the answer of a get or a set, or SnmpError saying why there is none."""
+    if errorIndication:
+        raise SnmpError(f'{what}: {errorIndication}')
+    if errorStatus:
+        raise SnmpError(f'{what}: the switch answered {errorStatus} at index {errorIndex}')
+    try:
+        return STATES[varBinds[0][1]]
+    except (IndexError, KeyError, TypeError) as e:
+        raise SnmpError(f'{what}: the answer {varBinds!r} is neither on nor off') from e
 
 
 def mk_params():
@@ -83,23 +104,6 @@ def mk_params():
 
     return params
 
-def transform_ret(o):
-    """
-    Extract the interesting info out of what we get from snmp
-    """
-
-    try:
-        v = o['varBinds']
-        v0=v[0]
-        i = v0[1]
-        ret = i
-        # import code; code.interact(local=locals())
-    except Exception as e:
-        print(e)
-        ret = None
-
-    return ret
-
 async def snmp_get_state(host, username, authKey, privKey, oid, port,
         authProtocol, privProtocol):
 
@@ -127,20 +131,12 @@ async def snmp_get_state(host, username, authKey, privKey, oid, port,
 
     errorIndication, errorStatus, errorIndex, varBinds = iterator
 
-    try:
-        v0 = varBinds[0]
-        i = v0[1]
-        state={1:'on',2:'off'}[i]
-    except Exception as e:
-        print(e)
-        state = None
-
     return {
         'errorIndication': errorIndication,
         'errorStatus': errorStatus,
         'errorIndex': errorIndex,
         'varBinds': varBinds,
-        'state': state,
+        'state': read_state(f'get port {port}', *iterator),
     }
 
 
@@ -178,23 +174,13 @@ async def snmp_set_state(host, username, authKey, privKey, oid, port, state,
     )
     errorIndication, errorStatus, errorIndex, varBinds = iterator
 
-    try:
-        v0 = varBinds[0]
-        i = v0[1]
-        state={1:'on',2:'off'}[i]
-    except Exception as e:
-        print(e)
-        state = None
-
-    ret = {
+    return {
             'errorIndication': errorIndication,
             'errorStatus': errorStatus,
             'errorIndex': errorIndex,
             'varBinds': varBinds,
-            'state': state,
+            'state': read_state(f'set port {port}', *iterator),
     }
-
-    return ret
 
 
 
@@ -240,27 +226,29 @@ def main2(args):
     o=asyncio.run( snmp_get_state(**params) )
     if args.verbose:
         pprint(o)
-
-    i = transform_ret(o)
-    state={1:'on',2:'off'}[i]
-    print(f"{args.port=} {state=}")
+    print(f"{args.port=} state={o['state']!r}")
 
     if args.state is not None:
         o=asyncio.run( snmp_set_state(**params, state=args.state) )
         if args.verbose:
             pprint(o)
-        i = transform_ret(o)
-        state={1:'on',2:'off'}[i]
-        print(f"{args.port=} {state=}")
+        print(f"{args.port=} state={o['state']!r}")
 
 
 def main():
+    """Exit status for the command line: 0, or 1 with the reason on stderr when the switch said no."""
     args = get_args()
 
-    if args.test:
-        test(args)
-    else:
-        main2(args)
+    try:
+        if args.test:
+            test(args)
+        else:
+            main2(args)
+    except SnmpError as e:
+        print(f'error: {e}', file=sys.stderr)
+        return 1
+    return 0
+
 
 if __name__=='__main__':
-    main()
+    sys.exit(main())
