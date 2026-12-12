@@ -1,10 +1,10 @@
 """The sweep loop: scan, recover, probe, decide, act, log.
 
 Reporting is the journal and nothing else, by design. What has to survive a
-restart is in one small file (memory.py): which ports hold a board of ours, and
-how many power cycles each has used up. The rest is found again: a port left in
-a bad state by the next scan, a board that does not work by the next sweeps. The
-first sweep after any start only observes.
+restart is in one small file (memory.py): which ports hold a board of ours, how
+many power cycles each has used up, and which ports this service has switched
+off. The rest is found again in the next sweeps. The first sweep after any start
+restarts no board.
 
 That matters because this process is meant to exit when the world stops making
 sense, rather than logging into the void forever. systemd restarts it; if the
@@ -22,24 +22,27 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
+from netgear_switch import PoEDetect
 from netgear_switch.snmp_write import PoeCycleTimeouts
 
 from switch_setup.cli import load_specs
 
 from . import memory
 from .config import WatchdogConfig
-from .cycle import cycle_port
+from .cycle import clear_fault, cycle_port
 from .policy import (
     BoardState,
     Camera,
     Decision,
     Observation,
     Reason,
-    Recovery,
+    boards_without_power,
     decide,
     ports_to_recover,
+    runs_old_root,
 )
 from .probe import SshProbe, probe_all
+from .root import Root, RootUnusable, read_root
 from .switches import Board, PortSnapshot, community_for, open_switch, scan_ports
 
 log = logging.getLogger("fleet_watchdog")
@@ -55,32 +58,41 @@ def _summarise(boards: list[Board]) -> str:
     return f"{', '.join(names[:_NAME_LIMIT])} and {len(names) - _NAME_LIMIT} more"
 
 
+def _still_so(obs: Observation, reason: Reason) -> bool:
+    if reason is Reason.CAMERA:
+        return obs.ok and obs.camera is Camera.NO_VIDEO
+    return not (obs.login_worked or obs.internal or obs.foreign)
+
+
 class Watchdog:
     def __init__(
         self,
         cfg: WatchdogConfig,
         probe: Callable[[Board], Observation] | None = None,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], object] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
         poe_timeouts: PoeCycleTimeouts | None = None,
     ) -> None:
         self.cfg = cfg
         self.probe = probe or SshProbe(cfg)
-        self.sleep = sleep
         self.clock = clock
+        self.wall = wall
+        # Set on SIGTERM and SIGINT. The flag is what decisions look at; the
+        # event is what ends a wait.
+        self._shutdown = False
+        self._stop = threading.Event()
+        # While a port is off nothing ends the wait, so `sleep` is for that
+        # alone. Every other wait is `wait`, which a stop ends at once.
+        self.sleep = sleep or time.sleep
+        self.wait = sleep or self._stop.wait
         self.states: dict[Board, BoardState] = memory.load(cfg.state_dir, cfg.pib_network)
         self._remembered: str | None = None
         self.first_sweep = True
         self._switches: dict[int, object] = {}
-        # Polling deadlines for clear_poe_fault. The library's defaults are
-        # right for real hardware; tests inject tiny ones.
+        # Deadlines for the switch to show a port off, and on again. The
+        # defaults are right for real hardware; tests inject tiny ones.
         self.poe_timeouts = poe_timeouts or PoeCycleTimeouts()
-        # Set by _request_shutdown (installed on SIGTERM/SIGINT in run()) and
-        # checked between sweeps. The role's own handler restarts this service
-        # whenever the config, env file or unit changes, so a routine converge
-        # can send SIGTERM mid-dwell; without this the loop would just die
-        # there instead of finishing the sweep in progress and exiting clean.
-        self._shutdown = False
         # run_cycles fans cycle() out across threads, and two boards on the
         # same switch in one sweep is the common case. Without this lock, two
         # threads can both pass the "not cached yet" check before either
@@ -89,14 +101,8 @@ class Watchdog:
         # open_switch deliberately: handle creation is already effectively
         # serial, and the lock is uncontended once a handle exists.
         self._switch_lock = threading.Lock()
-        # Ports this process switched off and has not seen come back. Only
-        # these are re-enabled: the board page's PoE control switches a port
-        # off and leaves it off, and re-enabling those would break the site's
-        # own off switch. In memory only, so after a restart a port this
-        # service stranded is indistinguishable from one a person switched
-        # off -- which is why every other admin-disabled port is reported on
-        # every sweep instead of being quietly fixed or quietly ignored.
-        self._stranded: set[Board] = set()
+        # The threads of a sweep write the memory as well: see note().
+        self._memory_lock = threading.RLock()
 
     # -- switch access ----------------------------------------------------
 
@@ -106,7 +112,9 @@ class Watchdog:
     def switch(self, index: int):
         with self._switch_lock:
             if index not in self._switches:
-                spec = next(s for s in self.specs() if s.index == index)
+                spec = next((s for s in self.specs() if s.index == index), None)
+                if spec is None:
+                    raise KeyError(f"switch {index} is not in {self.cfg.switches_config}")
                 self._switches[index] = open_switch(spec, community_for(index))
             return self._switches[index]
 
@@ -140,89 +148,191 @@ class Watchdog:
                 log.error("switch %s unreadable, skipping its ports: %s", spec.index, exc)
         return snapshots, failures
 
-    # -- putting ports back into service ----------------------------------
+    # -- the memory -------------------------------------------------------
 
-    def recover(self, snapshots: list[PortSnapshot], dry_run: bool = False) -> None:
-        """Clear PoE faults, and re-enable ports THIS service switched off.
+    def remember(self) -> None:
+        """Write the memory if it changed. A failure ends the sweep: without
+        its memory this service could restart a board without limit."""
+        with self._memory_lock:
+            text = memory.render(self.states)
+            if text != self._remembered:
+                memory.save(self.cfg.state_dir, text)
+                self._remembered = text
+
+    def note(self, board: Board, *, switched_off: bool, count: str | None = None) -> None:
+        """Write down that a port is off, or on again, and one more attempt."""
+        with self._memory_lock:
+            state = self.states.setdefault(board, BoardState())
+            state.switched_off = switched_off
+            if count:
+                setattr(state, count, getattr(state, count) + 1)
+            self.remember()
+
+    # -- switching ports on and off ---------------------------------------
+
+    def switch_on(self, board: Board) -> bool:
+        """Switch on a port that this service switched off, and forget that it
+        did once the switch reads it back. It stays written down otherwise."""
+        error: Exception | None = None
+        for attempt in range(3):
+            if attempt:
+                self.sleep(2)
+            try:
+                self.switch(board.switch).set_poe(board.port, True)
+            except Exception as exc:  # noqa: BLE001 - whatever it was, try again
+                error = exc
+                continue
+            self.note(board, switched_off=False)
+            return True
+        log.error(
+            "%s COULD NOT RESTORE POWER (%s). This service switched it off, and "
+            "tries again at every sweep and at its next start.", board, error,
+        )
+        return False
+
+    def switch_on_what_was_left_off(self, dry_run: bool) -> None:
+        """Before anything else, whatever else is wrong: a port this service
+        switched off is never left off. Also one that is excluded by now."""
+        for board in [b for b, state in self.states.items() if state.switched_off]:
+            if dry_run:
+                log.warning("%s was left off by this service; would switch it on", board)
+            elif self.switch_on(board):
+                self.states[board].last_cycle = self.clock()
+                log.warning("%s was left off by this service; switched it on", board)
+
+    def read_root(self) -> Root:
+        return read_root(self.cfg.nfs_root, self.wall(), self.cfg.root_update_hold)
+
+    def why_not(self, board: Board, reason: Reason | None) -> str | None:
+        """The last look before the power is cut: a reason to leave it, or None.
+
+        The sweep that decided it can be minutes old. Since then the board may
+        have come back, somebody may have switched its port off, or an update
+        of the root may have begun. `reason` is None for a PoE fault.
+        """
+        port = next((p for p in self.switch(board.switch).get_poe() if p.port == board.port), None)
+        if port is None:
+            return "the switch does not list the port"
+        if not port.admin_enabled:
+            return "somebody switched the port off"
+        if reason is None:
+            if port.detect is not PoEDetect.FAULT:
+                return "the PoE fault is gone"
+        else:
+            if port.detect is not PoEDetect.DELIVERING:
+                return f"the port gives no power any more ({port.detect.value})"
+            seen = probe_all(self.probe, [board], 1, lambda: self._shutdown, self.wall)
+            if seen and not _still_so(seen[0], reason):
+                return "it is not so any more"
+        root = self.read_root()
+        if root.hold:
+            return root.hold
+        if reason is not None and seen and seen[0].refused and runs_old_root(self.states[board], root):
+            return "its ssh server answers, and it runs an old root"
+        if self._shutdown:
+            return "this service was asked to stop"
+        return None
+
+    def may_cut(self, board: Board, reason: Reason | None) -> bool:
+        if self._shutdown:
+            why: str | None = "this service was asked to stop"
+        else:
+            try:
+                why = self.why_not(board, reason)
+            except Exception as exc:  # noqa: BLE001 - not known is no
+                why = f"the last look at it failed: {exc}"
+        if why:
+            log.warning("%s left alone: %s", board, why)
+        return why is None
+
+    def recover(self, snapshots: list[PortSnapshot], hold: str | None = None, dry_run: bool = False) -> int:
+        """Clear PoE faults, and report the ports that are not in service.
 
         Runs before probing: a port that is not delivering has no board to
-        probe, so recovery is the only thing that can ever bring it back. A
-        port recovered here is not probed until the next sweep, which is also
-        about how long a board takes to boot.
+        probe. A port recovered here is not probed until the next sweep, which
+        is also about how long a board takes to boot.
 
         Ports switched off by anyone else are reported and left alone -- see
-        policy.ports_to_recover. On a dry run nothing is written at all, which
-        is what makes the role's verify step safe to run against production.
+        policy.ports_to_recover. Returns how many power cycles it made.
         """
-        for snap in snapshots:
-            if snap.delivering:
-                self._stranded.discard(snap.board)
-
-        to_recover, attention, left_alone = ports_to_recover(
-            snapshots, self.states, self.cfg, self.clock(), self._stranded
+        faulted, attention, left_alone = ports_to_recover(
+            snapshots, self.states, self.cfg, self.clock()
         )
         for board, why in attention:
             log.error("%s %s", board, why)
         for board, why in left_alone:
             log.warning("%s %s", board, why)
-        if not to_recover:
-            return
+        room = 0 if hold else max(0, self.cfg.max_cycles_per_sweep)
+        for board in faulted[room:]:
+            log.warning("%s PoE fault; not cleared in this sweep: %s", board, hold or "enough power cycles for one")
+        now = faulted[:room]
         if dry_run:
-            for board, why in to_recover:
-                log.warning("%s would recover: %s", board, why.value)
-            return
-        workers = max(1, min(self.cfg.cycle_concurrency, len(to_recover)))
-        with ThreadPoolExecutor(workers) as pool:
-            list(pool.map(lambda item: self.recover_one(*item), to_recover))
+            for board in now:
+                log.warning("%s would clear its PoE fault", board)
+            return len(now)
+        if not now:
+            return 0
+        with ThreadPoolExecutor(max(1, min(self.cfg.cycle_concurrency, len(now)))) as pool:
+            return sum(pool.map(self.clear_one, now))
 
-    def recover_one(self, board: Board, why: Recovery) -> None:
-        state = self.states.setdefault(board, BoardState())
-        state.recovery_attempts += 1
+    def clear_one(self, board: Board) -> bool:
+        """Clear one PoE fault. True if the port was switched off for it."""
+        if not self.may_cut(board, None):
+            return False
+        # Written down BEFORE the port goes off: see cycle().
+        self.note(board, switched_off=True, count="recovery_attempts")
+        state = self.states[board]
         log.warning(
-            "%s recovering (%s), attempt %d of %d",
-            board, why.value, state.recovery_attempts, self.cfg.max_recovery_attempts,
+            "%s clearing its PoE fault, attempt %d of %d",
+            board, state.recovery_attempts, self.cfg.max_recovery_attempts,
         )
         try:
-            sw = self.switch(board.switch)
-            if why is Recovery.FAULT:
-                # Re-arms the port and polls until detect leaves FAULT for
-                # DELIVERING or SEARCHING. Raises if it never does.
-                sw.clear_poe_fault(board.port, timeouts=self.poe_timeouts)
-            else:
-                sw.set_poe(board.port, True)
-            self._stranded.discard(board)
-            log.warning("%s recovered from %s: port back in service", board, why.value)
+            clear_fault(self.switch(board.switch), board.port, **self._waits())
+            log.warning("%s PoE fault cleared: port back in service", board)
         except Exception as exc:  # noqa: BLE001 - one port must not end the sweep
-            log.error("%s recovery failed (%s): %s", board, why.value, exc)
+            log.error("%s clearing its PoE fault failed: %s", board, exc)
         finally:
-            # Whether or not it worked, give the port the boot grace before
-            # anything else touches it.
+            # Whether or not it worked, the port is on again, and has the boot
+            # grace before anything else touches it.
             state.last_cycle = self.clock()
+            self.switch_on(board)
+        return True
+
+    def _waits(self) -> dict:
+        return {
+            "sleep": self.sleep,
+            "wait": self.wait,
+            "stopping": lambda: self._shutdown,
+            "off_timeout": self.poe_timeouts.off_timeout,
+            "on_timeout": self.poe_timeouts.on_timeout,
+            "poll": self.poe_timeouts.poll_interval,
+        }
 
     # -- one sweep --------------------------------------------------------
-
-    def remember(self) -> None:
-        """Write the memory if it changed. A failure ends the sweep: without
-        its memory this service could restart a board without limit."""
-        text = memory.render(self.states)
-        if text != self._remembered:
-            memory.save(self.cfg.state_dir, text)
-            self._remembered = text
 
     def sweep(self, dry_run: bool = False) -> Decision:
         """Look at every port, decide, and act. A dry run writes nothing,
         neither to a switch nor to the memory."""
+        self.switch_on_what_was_left_off(dry_run)
         if not dry_run:
             # The first time this always writes, so a directory that cannot be
-            # written stops the service before it has done anything.
+            # written stops the service before it has cut anything.
             self.remember()
+        root = self.read_root()
         snapshots, switch_errors = self.scan()
-        self.recover(snapshots, dry_run=dry_run)
+        spent = self.recover(snapshots, hold=root.hold, dry_run=dry_run)
 
         boards = [s.board for s in snapshots if s.delivering and not s.link_switched_off]
-        observations = probe_all(self.probe, boards, self.cfg.probe_concurrency)
+        observations = probe_all(
+            self.probe, boards, self.cfg.probe_concurrency, lambda: self._shutdown, self.wall
+        )
+        if self._shutdown:
+            # The stop may have ended the logins too. What they say is worth nothing.
+            return Decision()
+        # Read again: the probes take minutes, and an update may have begun.
         decision = decide(
-            observations, self.states, self.cfg, self.clock(), self.first_sweep
+            observations, self.states, self.cfg, self.clock(), self.first_sweep,
+            root=self.read_root(), spent=spent,
         )
         self.first_sweep = False
 
@@ -253,6 +363,8 @@ class Watchdog:
         board's story without the service being restarted in verbose mode.
         """
         strangers = {board for board, _ in decision.strangers}
+        stale = {board for board, _ in decision.stale}
+        held = {switch for switch, _ in decision.held_switches}
         for obs in observations:
             if obs.ok:
                 log.debug(
@@ -261,13 +373,16 @@ class Watchdog:
                     f"{obs.uptime_s / 3600:.1f}h" if obs.uptime_s is not None else "-",
                     obs.camera.value if obs.camera else "-",
                 )
-                if obs.camera is Camera.NO_VIDEO:
+                if obs.camera is Camera.NO_VIDEO and obs.board not in stale:
                     self.log_dark_camera(obs, decision)
             elif obs.internal:
                 # probe_all already logged this one with its traceback; saying
                 # it twice at two severities just buries the traceback.
                 continue
-            elif obs.board in strangers or decision.breaker_tripped:
+            elif (
+                obs.board in strangers or obs.board in stale or obs.board.switch in held
+                or decision.breaker_tripped or decision.hold
+            ):
                 continue  # said below
             else:
                 state = self.states.get(obs.board, BoardState())
@@ -280,14 +395,15 @@ class Watchdog:
         faulted = [s.board for s in snapshots if s.faulted]
         off = [s.board for s in snapshots if s.powered_off]
         log.info(
-            "sweep: ports=%d occupied=%d ours=%d ok=%d failed=%d strangers=%d internal=%d "
+            "sweep: ports=%d occupied=%d ours=%d ok=%d failed=%d stale=%d strangers=%d internal=%d "
             "cameras=%d no_video=%d "
-            "faulted=%d off=%d cycling=%d%s",
+            "faulted=%d off=%d cycling=%d waiting=%d%s%s",
             len(snapshots),
             decision.occupied,
             decision.ours,
-            decision.ours - decision.failed,
+            decision.ours - decision.failed - sum(1 for o in observations if o.board in stale and not o.ok),
             decision.failed,
+            len(decision.stale),
             len(decision.strangers),
             decision.internal_errors,
             decision.cameras,
@@ -295,20 +411,35 @@ class Watchdog:
             len(faulted),
             len(off),
             len(decision.cycles),
+            len(decision.waiting),
+            " HOLD" if decision.hold else "",
             " BREAKER" if decision.breaker_tripped else "",
         )
+        if decision.hold:
+            log.log(
+                logging.ERROR if decision.hold_alarm else logging.WARNING,
+                "restarting nothing: %s", decision.hold,
+            )
+        for switch, what in decision.held_switches:
+            log.error(
+                "breaker for switch %d: %s; restarting none of them. Suspect the "
+                "link to that switch or its network, not the boards.", switch, what,
+            )
+        for switch, what in decision.held_cameras:
+            if not decision.camera_breaker:
+                log.error("camera breaker for switch %d: %s; restarting no board there for its camera.", switch, what)
         if decision.breaker_tripped:
             log.error(
                 "circuit breaker: %d of %d boards failed; cycling nothing. "
                 "Suspect the watchdog, not the fleet: key, user, routing, switch "
                 "or the NFS root host key.",
-                decision.failed, decision.ours,
+                decision.failed, decision.ours - len(decision.stale),
             )
             # One line rather than one per board: under a breaker every board
             # is failing, and 35 warnings a sweep buries the breaker itself.
             log.error(
                 "circuit breaker: failing boards: %s",
-                _summarise([o.board for o in observations if not o.ok and o.board not in strangers]),
+                _summarise([o.board for o in observations if not o.ok and o.board not in strangers and o.board not in stale]),
             )
 
         if decision.camera_breaker:
@@ -320,6 +451,18 @@ class Watchdog:
             )
         for board, why in decision.attention:
             log.error("%s %s", board, why)
+        for board, reason in decision.waiting:
+            log.warning(
+                "%s waits for a later sweep (%s): %d power cycles are enough for one",
+                board, reason.value, self.cfg.max_cycles_per_sweep,
+            )
+        for board, why in decision.stale:
+            log.warning("%s %s", board, why)
+        without_power = boards_without_power(snapshots, self.states)
+        if without_power:
+            log.warning("%d board(s) of ours without power:", len(without_power))
+        for board, why in without_power:
+            log.warning("%s gets no power from its port, the switch says: %s", board, why)
         if decision.strangers:
             log.warning("%d powered port(s) without a board of ours:", len(decision.strangers))
         for board, why in decision.strangers:
@@ -327,8 +470,12 @@ class Watchdog:
 
     def log_dark_camera(self, obs: Observation, decision: Decision) -> None:
         failures = self.states.get(obs.board, BoardState()).camera_failures
-        if decision.camera_breaker or obs.board in {board for board, _ in decision.attention}:
-            return  # said by the breaker's line, or by the line that gives it up
+        if (
+            decision.hold or decision.camera_breaker
+            or obs.board.switch in {switch for switch, _ in decision.held_cameras}
+            or obs.board in {board for board, _ in decision.attention}
+        ):
+            return  # said by the line of the hold or the breaker, or by the one that gives it up
         if obs.board in decision.dark:
             log.warning(
                 "%s camera sends no video (%d consecutive, cycles at %d): %s",
@@ -343,60 +490,54 @@ class Watchdog:
     def run_cycles(self, decision: Decision) -> None:
         if not decision.cycles:
             return
-        # Counted and written down before any of them is made, whether or not it
-        # then works: a service that dies in the middle has used it up.
-        for board, reason in decision.cycles:
-            state = self.states.setdefault(board, BoardState())
-            if reason is Reason.CAMERA:
-                state.camera_cycles += 1
-            else:
-                state.unanswered_cycles += 1
-        self.remember()
         workers = max(1, min(self.cfg.cycle_concurrency, len(decision.cycles)))
         with ThreadPoolExecutor(workers) as pool:
             list(pool.map(lambda item: self.cycle(*item), decision.cycles))
 
     def cycle(self, board: Board, reason: Reason) -> None:
+        if not self.may_cut(board, reason):
+            return
         log.warning("%s cycling PoE: %s", board, reason.value)
-        # Recorded BEFORE the write: if this process dies between the off and
-        # the on, the next sweep must know the port was left off by us rather
-        # than by a person at the board page.
-        self._stranded.add(board)
+        # Written down BEFORE the port goes off, whether or not the cycle then
+        # works. If this process dies between the off and the on, the next one
+        # knows that the port was left off by this service, not by a person at
+        # the board page, and that this cycle is used up. If it cannot be
+        # written, this raises and the port stays on.
+        self.note(
+            board, switched_off=True,
+            count="camera_cycles" if reason is Reason.CAMERA else "unanswered_cycles",
+        )
+        state = self.states[board]
+        restored = False
         try:
             cycle_port(
-                self.switch(board.switch),
-                board.port,
-                self.cfg.poe_off_seconds,
-                sleep=self.sleep,
+                self.switch(board.switch), board.port, self.cfg.poe_off_seconds, **self._waits()
             )
-            self._stranded.discard(board)
+            # Whatever runs on it now started just now, from the present root.
+            state.started = int(self.wall())
         except Exception as exc:  # noqa: BLE001 - includes CycleError
             log.error("%s cycle failed: %s", board, exc)
-            # A cycle that dies between the off and the on leaves the port
-            # dark. Try to undo it here for speed, but this is no longer the
-            # last line of defence: the next sweep's scan sees an
-            # admin-disabled port and recovers it (see ports_to_recover).
-            try:
-                self.switch(board.switch).set_poe(board.port, True)
-                self._stranded.discard(board)
-                log.error("%s power restored after the failed cycle", board)
-            except Exception as restore_exc:  # noqa: BLE001
-                log.error(
-                    "%s COULD NOT RESTORE POWER (%s); the next sweep will try "
-                    "again. If it stays off, recover with the board page's "
-                    "Reset button or fpgas-switch PoE control.",
-                    board, restore_exc,
-                )
+            restored = True
         finally:
             # The grace starts whether or not the cycle completed. A port that
             # failed to come back must not be hammered every sweep either.
-            self.states.setdefault(board, BoardState()).last_cycle = self.clock()
+            state.last_cycle = self.clock()
+            if self.switch_on(board) and restored:
+                log.error("%s power restored after the failed cycle", board)
 
     # -- the loop ---------------------------------------------------------
 
+    def stop_on_signals(self) -> None:
+        # Not in __init__: signal.signal only works from the main thread.
+        signal.signal(signal.SIGTERM, self._request_shutdown)
+        signal.signal(signal.SIGINT, self._request_shutdown)
+
     def _request_shutdown(self, signum, frame) -> None:  # noqa: ARG002 - signal handler signature
-        log.info("received signal %d, stopping after the current sweep", signum)
         self._shutdown = True
+        # From a thread: the main thread, which runs this handler, may be inside
+        # the event's own wait at this moment, and then set() would wait for
+        # itself for ever.
+        threading.Thread(target=self._stop.set, daemon=True).start()
 
     def run(self) -> int:
         """Sweep until told to stop, or until the world stops making sense.
@@ -407,10 +548,7 @@ class Watchdog:
         continuing to log into the journal would be the only thing this
         service was achieving.
         """
-        # Installed here, not __init__: signal.signal only works from the
-        # main thread, and run() is where that assumption actually holds.
-        signal.signal(signal.SIGTERM, self._request_shutdown)
-        signal.signal(signal.SIGINT, self._request_shutdown)
+        self.stop_on_signals()
         log.info(
             "fleet watchdog starting: interval=%.0fs threshold=%d "
             "cycles=%d camera-threshold=%d camera-cycles=%d off=%.0fs "
@@ -426,11 +564,16 @@ class Watchdog:
             started = self.clock()
             try:
                 decision = self.sweep()
+            except (memory.MemoryUnusable, RootUnusable) as exc:
+                log.error("%s. Stopping: this service must not act without it.", exc)
+                return 1
             except Exception:
                 log.exception(
                     "sweep failed; exiting so systemd restarts the service"
                 )
                 return 1
+            if self._shutdown:
+                break
             if decision.unhealthy:
                 unhealthy_streak += 1
                 log.error(
@@ -452,10 +595,8 @@ class Watchdog:
                         "recovered after %d unhealthy sweep(s)", unhealthy_streak
                     )
                 unhealthy_streak = 0
-            if self._shutdown:
-                break
             # Sweeps never overlap. A sweep that overruns simply starts the
             # next one immediately rather than stacking.
-            self.sleep(max(0.0, self.cfg.interval - (self.clock() - started)))
+            self.wait(max(0.0, self.cfg.interval - (self.clock() - started)))
         log.info("fleet watchdog stopping")
         return 0

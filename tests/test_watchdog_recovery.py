@@ -15,7 +15,7 @@ from netgear_switch.snmp_write import PoeCycleTimeouts
 from netgear_switch.virtual.server import VirtualSwitch
 
 from fleet_watchdog.config import WatchdogConfig, load_config
-from fleet_watchdog.policy import BoardState, Observation, Reason, Recovery, ports_to_recover
+from fleet_watchdog.policy import BoardState, Observation, ports_to_recover
 from fleet_watchdog.service import Watchdog
 from fleet_watchdog.switches import PortSnapshot, make_board
 
@@ -29,7 +29,7 @@ FAST = PoeCycleTimeouts(off_timeout=5.0, on_timeout=5.0, poll_interval=0.05)
 
 def cfg(**kw):
     base = dict(
-        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd",
+        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
     )
     base.update(kw)
     return WatchdogConfig(**base)
@@ -50,18 +50,8 @@ def snap(port, detect, admin_enabled=True, link_enabled=True):
 
 def test_a_faulted_port_is_recovered():
     recover, attention, left = ports_to_recover([snap(46, PoEDetect.FAULT)], {}, cfg(), 0.0)
-    assert [(b.port, w) for b, w in recover] == [(46, Recovery.FAULT)]
+    assert [b.port for b in recover] == [46]
     assert attention == []
-    assert left == []
-
-
-def test_a_port_this_service_stranded_is_switched_back_on():
-    """The half-finished-cycle case: this process turned the port off and
-    never turned it back on."""
-    board = make_board(2, 20, "10.21")
-    ports = [snap(20, PoEDetect.DISABLED, admin_enabled=False)]
-    recover, _, left = ports_to_recover(ports, {}, cfg(), 0.0, stranded={board})
-    assert [(b.port, w) for b, w in recover] == [(20, Recovery.POWERED_OFF)]
     assert left == []
 
 
@@ -70,15 +60,14 @@ def test_a_port_somebody_else_switched_off_is_left_off():
     no timer (snmp_switch.LibraryPort.set). Re-enabling those would make the
     site's own off switch stop working within five minutes."""
     ports = [snap(20, PoEDetect.DISABLED, admin_enabled=False)]
-    recover, attention, left = ports_to_recover(ports, {}, cfg(), 0.0, stranded=frozenset())
+    recover, attention, left = ports_to_recover(ports, {}, cfg(), 0.0)
     assert recover == []
     assert [b.port for b, _ in left] == [20]
     assert "did not switch it off" in left[0][1]
 
 
 def test_a_port_switched_off_by_somebody_else_is_reported_every_sweep():
-    """Left alone must not mean unmentioned: after a restart this is also
-    what a port this service stranded looks like."""
+    """Left alone must not mean unmentioned."""
     ports = [snap(20, PoEDetect.DISABLED, admin_enabled=False)]
     for _ in range(3):
         _, _, left = ports_to_recover(ports, {}, cfg(), 0.0)
@@ -170,6 +159,7 @@ def virtual_switch():
 
 @pytest.fixture()
 def config_path(virtual_switch, tmp_path, monkeypatch):
+    (tmp_path / "root/etc").mkdir(parents=True)
     switches = tmp_path / "switches.yml"
     switches.write_text(textwrap.dedent(f"""
         switches:
@@ -188,6 +178,7 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         ssh_key: /k
         known_hosts: /kh
         state_dir: {tmp_path}
+        nfs_root: {tmp_path}/root
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
     return str(watchdog)
@@ -218,22 +209,6 @@ def test_a_real_poe_fault_is_cleared_by_one_recovery_pass(config_path):
 
 def admin_enabled(wd, port):
     return next(p for p in wd.switch(2).get_poe() if p.port == port).admin_enabled
-
-
-def test_a_port_this_service_stranded_is_switched_back_on_by_a_sweep(config_path):
-    """A cycle that dies between the off and the on leaves the port dark.
-    Before this, nothing ever looked at that port again."""
-    wd = build(config_path)
-    board = make_board(2, 20, "10.21")
-    wd.switch(2).set_poe(20, False)
-    wd._stranded.add(board)
-    assert admin_enabled(wd, 20) is False
-
-    snapshots, _ = wd.scan()
-    wd.recover(snapshots)
-
-    assert admin_enabled(wd, 20) is True
-    assert board not in wd._stranded
 
 
 def test_a_sweep_leaves_a_port_somebody_else_switched_off(config_path, caplog):
@@ -269,23 +244,6 @@ def test_a_board_whose_link_is_switched_off_is_neither_probed_nor_cycled(config_
 
     assert probed == [48]
     assert [b.port for b, _ in d.cycles] == [48]
-
-
-def test_a_cycle_that_fails_leaves_the_board_marked_stranded(config_path, monkeypatch):
-    """So the next sweep knows the port was left off by this service rather
-    than by a person, and may therefore turn it back on."""
-    wd = build(config_path)
-    monkeypatch.setattr(
-        "fleet_watchdog.service.cycle_port",
-        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dwell interrupted")),
-    )
-    monkeypatch.setattr(
-        type(wd.switch(2)), "set_poe",
-        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("switch gone")),
-    )
-    board = make_board(2, 44, "10.21")
-    wd.cycle(board, Reason.UNREACHABLE)
-    assert board in wd._stranded
 
 
 def test_a_dry_run_recovers_nothing(config_path):

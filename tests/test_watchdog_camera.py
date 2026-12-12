@@ -5,15 +5,17 @@ import dataclasses
 import logging
 
 import pytest
+from netgear_switch import PoEDetect
 
 from fleet_watchdog.config import WatchdogConfig
 from fleet_watchdog.policy import BoardState, Camera, Decision, Observation, Reason, decide
 from fleet_watchdog.service import Watchdog
 from fleet_watchdog.switches import make_board
+from tests.watchdog_fakes import FakeSwitch
 
 NOW = 1_000_000.0
 CFG = WatchdogConfig(
-    switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd",
+    switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
     camera_fail_threshold=4, max_camera_cycles=2,
 )
 BOARDS = [make_board(2, port, "10.21") for port in range(1, 11)]
@@ -124,11 +126,14 @@ def test_a_camera_that_is_not_found_does_not_give_them_back():
 
 def test_each_reason_uses_up_its_own_power_cycles(monkeypatch, tmp_path):
     monkeypatch.setattr("fleet_watchdog.service.cycle_port", lambda *a, **k: None)
-    wd = watchdog({}, state_dir=str(tmp_path))
-    monkeypatch.setattr(wd, "switch", lambda index: None)
+    (tmp_path / "etc").mkdir()
+    wd = watchdog({}, state_dir=str(tmp_path), nfs_root=str(tmp_path))
+    monkeypatch.setattr(wd, "switch", lambda index: FakeSwitch({1: PoEDetect.DELIVERING}))
     state = wd.states.setdefault(BOARDS[0], BoardState())
+    wd.probe = dead
     wd.run_cycles(Decision(cycles=((BOARDS[0], Reason.UNREACHABLE),)))
     assert (state.unanswered_cycles, state.camera_cycles) == (1, 0)
+    wd.probe = lambda b: seen(b, Camera.NO_VIDEO)
     wd.run_cycles(Decision(cycles=((BOARDS[0], Reason.CAMERA),)))
     assert (state.unanswered_cycles, state.camera_cycles) == (1, 1)
 
