@@ -19,6 +19,7 @@ def test_defaults_apply_when_only_required_keys_are_given(tmp_path):
         pib_network: "10.21"
         ssh_key: /var/lib/fleet-watchdog/id_ed25519
         known_hosts: /var/lib/fleet-watchdog/known_hosts
+        state_dir: /sd
     """))
     assert isinstance(cfg, WatchdogConfig)
     assert cfg.interval == 300
@@ -40,6 +41,7 @@ def test_values_override_defaults(tmp_path):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
         interval: 60
         fail_threshold: 5
         ssh_user: debian
@@ -55,11 +57,22 @@ def test_exclusions_are_keyed_by_switch_index_as_int(tmp_path):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
         exclude:
           1: [13]
           2: [11, 12, 27, 30]
     """))
     assert cfg.exclude == {1: frozenset({13}), 2: frozenset({11, 12, 27, 30})}
+
+
+def test_the_directory_for_the_memory_is_required(tmp_path):
+    with pytest.raises(ConfigError, match="state_dir"):
+        load_config(write(tmp_path, """
+            switches_config: /s
+            pib_network: "10.21"
+            ssh_key: /k
+            known_hosts: /kh
+        """))
 
 
 def test_a_missing_required_key_is_a_clear_error(tmp_path):
@@ -68,6 +81,7 @@ def test_a_missing_required_key_is_a_clear_error(tmp_path):
             switches_config: /etc/fpgas/switches.yml
             ssh_key: /k
             known_hosts: /kh
+            state_dir: /sd
         """))
 
 
@@ -77,6 +91,7 @@ def test_the_config_is_immutable(tmp_path):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
     """))
     with pytest.raises(Exception):
         cfg.interval = 1
@@ -92,6 +107,7 @@ def test_an_unknown_key_is_fatal(tmp_path):
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
+            state_dir: /sd
             fail_treshold: 9
         """))
 
@@ -103,6 +119,7 @@ def test_the_unknown_key_error_lists_what_was_expected(tmp_path):
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
+            state_dir: /sd
             fail_treshold: 9
         """))
 
@@ -114,6 +131,7 @@ def test_every_unknown_key_is_named_not_just_the_first(tmp_path):
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
+            state_dir: /sd
             intervl: 60
             zzz_bogus: 1
         """))
@@ -133,6 +151,7 @@ def test_a_key_of_the_removed_reset_is_fatal_and_says_why(tmp_path, key):
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
+            state_dir: /sd
             {key}: 1
         """))
 
@@ -144,6 +163,7 @@ def test_a_value_of_the_wrong_type_names_the_key(tmp_path):
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
+            state_dir: /sd
             interval: not-a-number
         """))
 
@@ -155,6 +175,7 @@ def test_a_malformed_exclude_block_names_itself(tmp_path):
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
+            state_dir: /sd
             exclude:
               1: 13
         """))
@@ -166,6 +187,7 @@ def test_the_new_health_settings_have_defaults(tmp_path):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
     """))
     assert cfg.unhealthy_exit_after == 3
     assert cfg.max_recovery_attempts == 3

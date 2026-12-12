@@ -42,6 +42,7 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
         poe_off_seconds: 30
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
@@ -293,6 +294,7 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_9", "public")
     wd = Watchdog(load_config(str(watchdog_yml)), probe=all_ok(), sleep=lambda s: None)

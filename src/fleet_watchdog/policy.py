@@ -46,6 +46,11 @@ class Observation:
 class BoardState:
     consecutive_failures: int = 0
     last_cycle: float | None = None
+    # Our login has worked on this port, so what is on it is a board of ours.
+    # Kept across restarts, as are the two counts of cycles below (memory.py).
+    answered: bool = False
+    # Power cycles for not answering since the login last worked.
+    unanswered_cycles: int = 0
     # Consecutive failed attempts to bring this port back into service, by
     # either route. Reset the moment the port is seen delivering again.
     recovery_attempts: int = 0

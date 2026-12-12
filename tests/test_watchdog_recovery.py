@@ -29,7 +29,7 @@ FAST = PoeCycleTimeouts(off_timeout=5.0, on_timeout=5.0, poll_interval=0.05)
 
 def cfg(**kw):
     base = dict(
-        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh",
+        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd",
     )
     base.update(kw)
     return WatchdogConfig(**base)
@@ -187,6 +187,7 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
     return str(watchdog)

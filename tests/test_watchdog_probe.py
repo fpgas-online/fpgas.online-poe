@@ -20,7 +20,7 @@ def cfg(**overrides):
         switches_config="/s",
         pib_network="10.21",
         ssh_key="/var/lib/fleet-watchdog/id_ed25519",
-        known_hosts="/var/lib/fleet-watchdog/known_hosts",
+        known_hosts="/var/lib/fleet-watchdog/known_hosts", state_dir="/sd",
         ssh_timeout=2,
     )
     return dataclasses.replace(base, **overrides)

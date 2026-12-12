@@ -25,7 +25,7 @@ from fleet_watchdog.switches import make_board
 
 def cfg(**kw):
     base = dict(
-        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh",
+        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd",
     )
     base.update(kw)
     return WatchdogConfig(**base)
@@ -262,6 +262,7 @@ def test_once_exits_non_zero_when_the_sweep_is_unhealthy(tmp_path, caplog):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
     """))
     with caplog.at_level(logging.ERROR):
         rc = main(["--config", str(watchdog), "--once", "--dry-run"])
@@ -276,6 +277,7 @@ def test_a_bad_config_is_fatal_rather_than_defaulted(tmp_path):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
+        state_dir: /sd
         fail_treshold: 9
     """))
     with pytest.raises(Exception, match="fail_treshold"):

@@ -40,8 +40,9 @@ _DEFAULTS: dict[str, object] = {
     # at all) before the process exits non-zero and lets systemd restart it.
     "unhealthy_exit_after": 3,
     # Consecutive failed attempts to bring one port back to a usable state
-    # (clearing a fault, or re-enabling a port left off) before the watchdog
-    # stops trying and just reports it. Reset the moment the port delivers.
+    # before the watchdog stops trying and just reports it: clearing a fault or
+    # re-enabling a port left off, reset the moment the port delivers; and
+    # power cycles of a board that does not answer, reset when it answers.
     "max_recovery_attempts": 3,
     # Consecutive sweeps a board that answers may have a camera and send no
     # video before it is cycled. Longer than fail_threshold: the camera unit
@@ -52,7 +53,7 @@ _DEFAULTS: dict[str, object] = {
     "max_camera_cycles": 2,
 }
 
-_REQUIRED = ("switches_config", "pib_network", "ssh_key", "known_hosts")
+_REQUIRED = ("switches_config", "pib_network", "ssh_key", "known_hosts", "state_dir")
 
 # Settings of the regular restart of boards that work, which this service no
 # longer does. Named so that a config still asking for it stops the service
@@ -71,6 +72,8 @@ class WatchdogConfig:
     pib_network: str
     ssh_key: str
     known_hosts: str
+    # Where the memory is kept across restarts (see memory.py).
+    state_dir: str
     interval: float = 300.0
     fail_threshold: int = 2
     ssh_timeout: float = 20.0
