@@ -201,19 +201,41 @@ board's uptime and the state of its `fpgas-cam.service`.
 | No camera, or no camera package | Nothing: healthy |
 | The board answers, but the state of its camera cannot be read | Reports an error of its own; never restarts for it |
 | The switch reports a PoE fault on the port | Clears it, at most `max_recovery_attempts` times, then reports it every sweep |
+| A board of ours gets no power from its port | Reports it every sweep, with what the switch says about the port |
 | Somebody switched the port's power or link off | Leaves it off and says so every sweep |
+| This service switched the port off and was stopped before it was on again | Switches it on, before anything else |
+| The ssh host key is not that of the boards' root | Reports it every sweep; never restarts it: it is another machine, or runs an old root |
+| The boards' root is being updated, or was a short time ago | Restarts nothing (see below) |
 
 A port holds a board of ours once the ssh login has worked on it. Nothing else says so: there is no list of boards or
 ports to keep. A board that was given up is ours again as soon as the login works.
 
-The service remembers this, and the power cycles used up on each port, in `ports.json` in `state_dir`, so a restart of
-the service gives none back. A missing file is an empty memory. A file it cannot read, understand or write stops the
+The service remembers this in `ports.json` in `state_dir`, with the time each board last started, the power cycles and
+the attempts to clear a fault used up on each port, and the ports it has switched off and not yet on again. So a restart
+of the service gives no power cycle back, and leaves no port off. A missing file is an empty memory. A file it cannot read, understand or write stops the
 service. After the first start, a board that is dead already is reported and not restarted: restart it by hand once.
+
+### Updates of the boards' root
+
+An update replaces files under the running boards, and they all refuse our login until they have rebooted, which they do
+by themselves, one by one. `nfs_root` is the directory of the root the boards boot from (the one with `etc` in it). In it
+the service reads what [nfsroot-watchdog](https://github.com/fpgas-online/nfsroot-watchdog) writes for the boards:
+
+- While there is an update lock, nothing is restarted, no PoE fault is cleared, and failures are not counted. A lock
+  older than 24 hours is a stuck update: still no restart, but an error in the journal.
+- The same holds for `root_update_hold` seconds (one hour by default) after the update.
+- After that, a board that started before the update and refuses our login, or has lost its camera, was held back on
+  purpose. It is reported every sweep and never restarted. One that does not answer at all is restarted as usual.
+- A lock or a marker that cannot be read or understood holds everything, with an error in the journal.
+
+### The camera
 
 The camera's state is the unit's: `active` is a working camera, an end with status 78 is no camera, an absent unit is
 no camera package, anything else is no video. `active` means that the gateway gets video only with the unit of
 [fpgas.online-cam PR 29](https://github.com/fpgas-online/fpgas.online-cam/pull/29), so that has to be in the Pis' root
 before this service is switched on.
+
+### Running it
 
 Deployed by the [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra)
 `fleet-watchdog` role as a systemd service on the gateway. Configuration is
@@ -230,7 +252,8 @@ fpgas-fleet-watchdog --config /etc/fpgas/watchdog.yml
 ```
 
 The dry run writes nothing, and needs no `state_dir` yet. Before the service has ever run, it names the boards that do
-not answer among the ports where the login has never worked. It proposes no restart: that takes several sweeps.
+not answer among the ports where the login has never worked. It proposes no restart: that takes several sweeps. Only a
+dry run can go beside the running service; any other second copy stops at once.
 
 A port counts as occupied when it is delivering PoE, whatever the MAC table
 says: a board hung hard enough to stop transmitting ages out of the MAC table,
@@ -242,7 +265,12 @@ Safety behaviour worth knowing before running it:
 - If at least `breaker_min_failures` of our boards do not answer and they are more than
   `breaker_fraction` of them, it restarts nothing and logs an error.
   Most of the fleet failing at once usually means the watchdog is broken, not
-  the fleet.
+  the fleet. The same limits hold for each switch by itself: then nothing on that switch is restarted, and the others
+  go on. The counts of failures start again, so that boards which come back one by one afterwards are not restarted.
+- One sweep makes at most `max_cycles_per_sweep` power cycles (4 by default), for all reasons together. The journal names
+  the boards that wait for the next one.
+- Right before it cuts the power it looks once more: a board that answers by now, a port that somebody switched off, or an
+  update that has begun ends it.
 - The same limits hold for cameras, judged on the boards that have one that was not given up, and so does every camera dark at once where
   there are two or more: that is the stream server. It then restarts no board for its camera, and goes on restarting
   boards that do not answer.
@@ -250,8 +278,10 @@ Safety behaviour worth knowing before running it:
   restarted is not restarted again in that time.
 - When the login works on no port at all, the sweep counts as failed; after `unhealthy_exit_after` of them in a row the
   service exits, so that systemd shows it.
-- `exclude` (a switch's index to a list of its ports, empty by default) makes it ignore ports altogether. No site should
-  need it.
+- Asked to stop, it finishes the power cycle it is in, up to the "on", and starts no other.
+- `exclude` (a switch's index to a list of its ports, empty by default) makes it ignore ports altogether. It is for the
+  setup port, where people flash EEPROMs and a power cycle would spoil one. The one thing it still does there is to switch
+  on a port that it had switched off itself.
 - Trunk and uplink ports are passed to the switch as protected, so a write to
   one raises rather than cutting the link to another switch.
 
