@@ -40,9 +40,9 @@ _DEFAULTS: dict[str, object] = {
     # at all) before the process exits non-zero and lets systemd restart it.
     "unhealthy_exit_after": 3,
     # Consecutive failed attempts to bring one port back to a usable state
-    # before the watchdog stops trying and just reports it: clearing a fault or
-    # re-enabling a port left off, reset the moment the port delivers; and
-    # power cycles of a board that does not answer, reset when it answers.
+    # before the watchdog stops trying and just reports it: clearing a fault,
+    # reset the moment the port is in service; and power cycles of a board
+    # that does not answer, reset when it answers.
     "max_recovery_attempts": 3,
     # Consecutive sweeps a board that answers may have a camera and send no
     # video before it is cycled. Longer than fail_threshold: the camera unit
@@ -51,9 +51,14 @@ _DEFAULTS: dict[str, object] = {
     # Power cycles of one board for its camera before it is only reported.
     # Given back when the camera sends video. 0: report, never cycle.
     "max_camera_cycles": 2,
+    # Power cycles in one sweep, for all reasons together. The rest waits.
+    "max_cycles_per_sweep": 4,
+    # Seconds after an update of the boards' root in which no board is
+    # restarted: they reboot themselves then, one by one.
+    "root_update_hold": 3600.0,
 }
 
-_REQUIRED = ("switches_config", "pib_network", "ssh_key", "known_hosts", "state_dir")
+_REQUIRED = ("switches_config", "pib_network", "ssh_key", "known_hosts", "state_dir", "nfs_root")
 
 # Settings of the regular restart of boards that work, which this service no
 # longer does. Named so that a config still asking for it stops the service
@@ -74,6 +79,8 @@ class WatchdogConfig:
     known_hosts: str
     # Where the memory is kept across restarts (see memory.py).
     state_dir: str
+    # The directory of the root the boards boot from, as this host sees it.
+    nfs_root: str
     interval: float = 300.0
     fail_threshold: int = 2
     ssh_timeout: float = 20.0
@@ -88,6 +95,8 @@ class WatchdogConfig:
     max_recovery_attempts: int = 3
     camera_fail_threshold: int = 4
     max_camera_cycles: int = 2
+    max_cycles_per_sweep: int = 4
+    root_update_hold: float = 3600.0
     exclude: Mapping[int, frozenset[int]] = field(default_factory=dict)
 
 

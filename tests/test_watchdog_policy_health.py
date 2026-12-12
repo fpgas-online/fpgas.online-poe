@@ -6,7 +6,7 @@ import dataclasses
 import pytest
 
 from fleet_watchdog.config import WatchdogConfig
-from fleet_watchdog.policy import BoardState, Observation, Reason, decide
+from fleet_watchdog.policy import BoardState, Camera, Observation, Reason, decide
 from fleet_watchdog.switches import make_board
 
 NOW = 1_000_000.0
@@ -14,7 +14,7 @@ NOW = 1_000_000.0
 
 def cfg(**overrides):
     base = WatchdogConfig(
-        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd"
+        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs"
     )
     return dataclasses.replace(base, **overrides)
 
@@ -92,13 +92,37 @@ def test_the_first_sweep_cycles_nothing_but_still_counts():
     assert st[bs[0]].consecutive_failures == 2
 
 
-def test_health_cycles_are_not_capped_per_sweep():
+def test_one_sweep_makes_a_limited_number_of_power_cycles_and_names_the_rest():
     bs = boards(10)
     st = states(bs)
-    obs = [dead(b) for b in bs[:4]] + [ok(b) for b in bs[4:]]
+    obs = [dead(b) for b in bs[:5]] + [ok(b) for b in bs[5:]]
     decide(obs, st, cfg(), NOW, first_sweep=False)
     d = decide(obs, st, cfg(), NOW + 300, first_sweep=False)
-    assert len(d.cycles) == 4
+    assert d.cycles == tuple((b, Reason.UNREACHABLE) for b in bs[:4])
+    assert d.waiting == ((bs[4], Reason.UNREACHABLE),)
+
+
+def test_the_limit_covers_dead_boards_dark_cameras_and_cleared_faults_together():
+    bs = boards(10)
+    st = states(bs)
+    st[bs[0]].consecutive_failures = 9
+    for b in bs[1:4]:
+        st[b].camera_failures = 9
+    obs = [dead(bs[0])] + [dataclasses.replace(ok(b, 9e4), camera=Camera.NO_VIDEO) for b in bs[1:4]] + [
+        dataclasses.replace(ok(b, 9e4), camera=Camera.WORKING) for b in bs[4:]]
+    d = decide(obs, st, cfg(), NOW, first_sweep=False, spent=2)
+    assert d.cycles == ((bs[0], Reason.UNREACHABLE), (bs[1], Reason.CAMERA))
+    assert [b for b, _ in d.waiting] == bs[2:4]
+
+
+def test_a_board_that_waited_goes_before_one_that_failed_later():
+    bs = boards(10)
+    st = states(bs)
+    st[bs[4]].consecutive_failures = 5
+    obs = [dead(b) for b in bs[:5]] + [ok(b) for b in bs[5:]]
+    decide(obs, st, cfg(), NOW, first_sweep=False)
+    d = decide(obs, st, cfg(max_cycles_per_sweep=1), NOW, first_sweep=False)
+    assert d.cycles == ((bs[4], Reason.UNREACHABLE),)
 
 
 def test_the_breaker_trips_when_most_of_the_fleet_fails():
@@ -118,7 +142,7 @@ def test_the_breaker_does_not_trip_at_exactly_half():
     st = states(bs)
     obs = [dead(b) for b in bs[:5]] + [ok(b) for b in bs[5:]]
     decide(obs, st, cfg(), NOW, first_sweep=False)
-    d = decide(obs, st, cfg(), NOW + 300, first_sweep=False)
+    d = decide(obs, st, cfg(max_cycles_per_sweep=10), NOW + 300, first_sweep=False)
     assert d.breaker_tripped is False
     assert len(d.cycles) == 5
 
@@ -134,12 +158,44 @@ def test_the_count_floor_lets_a_small_site_recover_itself():
     assert len(d.cycles) == 2
 
 
-def test_the_breaker_still_advances_failure_counts():
-    bs = boards(10)
+def test_the_counts_start_again_while_the_breaker_is_tripped():
+    """Else the first sweep after the cause is gone restarts every board that
+    is not back yet."""
+    bs = boards(40)
     st = states(bs)
-    obs = [dead(b) for b in bs[:6]] + [ok(b) for b in bs[6:]]
-    decide(obs, st, cfg(), NOW, first_sweep=False)
-    assert st[bs[0]].consecutive_failures == 1
+    for i in range(3):
+        assert decide([dead(b) for b in bs], st, cfg(), NOW + 300 * i, first_sweep=False).breaker_tripped
+    half_back = [ok(b, 60.0) for b in bs[:20]] + [dead(b) for b in bs[20:]]
+    d = decide(half_back, st, cfg(), NOW + 900, first_sweep=False)
+    assert (d.breaker_tripped, d.cycles) == (False, ())
+
+
+def test_the_limits_of_the_breaker_hold_for_each_switch():
+    """A small switch behind a broken trunk is less than half of the fleet."""
+    first, second = boards(20, 1), boards(18, 2)
+    st = states(first + second)
+    obs = [dead(first[0])] + [ok(b) for b in first[1:]] + [dead(b) for b in second]
+    for i in range(3):
+        d = decide(obs, st, cfg(), NOW + 300 * i, first_sweep=False)
+    assert d.held_switches == ((2, "18 of 18 boards do not answer"),)
+    assert (d.breaker_tripped, d.unhealthy) == (False, None)
+    assert d.cycles == ((first[0], Reason.UNREACHABLE),)  # the other switch goes on
+
+    # and when its trunk is back, its boards start at nothing
+    obs = [ok(b) for b in first + second[:15]] + [dead(b) for b in second[15:]]
+    assert decide(obs, st, cfg(), NOW + 900, first_sweep=False).cycles == ()
+
+
+def test_the_limits_for_cameras_hold_for_each_switch():
+    first, second = boards(20, 1), boards(6, 2)
+    def seen(b, camera):
+        return dataclasses.replace(ok(b, 9e4), camera=camera)
+    obs = [seen(b, Camera.WORKING) for b in first + second[4:]] + [seen(b, Camera.NO_VIDEO) for b in second[:4]]
+    st = states(first + second)
+    for i in range(6):
+        d = decide(obs, st, cfg(), NOW + 300 * i, first_sweep=False)
+        assert (d.camera_breaker, d.cycles) == (False, ())
+    assert d.held_cameras == ((2, "4 of 6 cameras send no video"),)
 
 
 def test_a_board_with_no_prior_state_is_tracked():
