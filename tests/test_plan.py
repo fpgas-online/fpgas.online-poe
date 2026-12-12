@@ -1,3 +1,6 @@
+import dataclasses
+
+import pytest
 from netgear_switch.models import VLANInfo, VlanMode
 
 from switch_setup.plan import (
@@ -5,6 +8,7 @@ from switch_setup.plan import (
     SwitchSpec,
     desired_state,
     diff,
+    foreign_memberships,
     hostname,
     vlan_id,
 )
@@ -42,7 +46,7 @@ def test_desired_state_switch1():
     assert d.tagged[49] == frozenset(range(2101, 2149)) | frozenset(range(2201, 2249))
     # downstream trunk carries only blocks BEHIND it
     assert d.tagged[50] == frozenset(range(2201, 2249))
-    assert d.vlan1_excluded == frozenset(range(1, 49))
+    assert d.board_ports == frozenset(range(1, 49))
     # house uplink is never in any map
     assert 52 not in d.untagged and 52 not in d.tagged and 52 not in d.pvids
 
@@ -97,3 +101,104 @@ def test_diff_idempotent_and_prunes_stale():
     # second run over the converged state (stale VLAN now gone) = no actions
     current_converged = [v for v in current if v.vlan_id != 2199]
     assert diff(current_converged, pvids, d) == []
+
+
+def welland_switch2_like(d):
+    """Switch state as welland's switches were after the per-port cutover
+    (fpgas.online-poe #16, #18): every board port has its own VLAN and PVID,
+    and is still an untagged member of the VLAN it was in before."""
+    current = [vinfo(1, "default", member=(49, 50, 52), untagged=(49, 50, 52))]
+    current += [vinfo(v, d.vlans[v], member={p, 49}, untagged={p}, tagged={49})
+                for p, v in enumerate(sorted(d.vlans), start=1)]
+    board_in_21 = set(range(1, 49)) - {41, 48}
+    current.append(vinfo(21, "fpgas", member=board_in_21 | {49, 52},
+                         untagged=board_in_21 | {49}, tagged={52}))
+    current.append(vinfo(5, "net", member={41, 52}, untagged={41}, tagged={52}))
+    current.append(vinfo(121, "t-fpgas", member={48, 52}, untagged={48},
+                         tagged={52}))
+    pvids = {p: 2200 + p for p in range(1, 49)} | {49: 21, 50: 1, 52: 1}
+    return current, pvids
+
+
+def test_diff_removes_board_ports_from_every_other_vlan():
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    actions = diff(current, pvids, d)
+    # every board port leaves the VLAN it was in before the cutover
+    expected = ([("membership", 5, 41, VlanMode.EXCLUDED)]
+                + [("membership", 21, p, VlanMode.EXCLUDED)
+                   for p in range(1, 49) if p not in (41, 48)]
+                + [("membership", 121, 48, VlanMode.EXCLUDED)])
+    assert actions == expected
+    # the gateway trunk (49) and house uplink (52) keep their memberships
+    assert not [a for a in actions if a[2] in (49, 50, 52)]
+
+
+def test_diff_removes_tagged_board_port_membership():
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    current.append(vinfo(30, "other", member={7, 52}, tagged={7, 52}))
+    assert ("membership", 30, 7, VlanMode.EXCLUDED) in diff(current, pvids, d)
+
+
+def test_diff_ignores_untagged_bitmap_without_egress():
+    # gsm7252ps: a VLAN's untagged bitmap defaults to all ports while its
+    # egress bitmap is empty. A port is a member only if it is in egress.
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    current.append(vinfo(40, "quirk", member=(), untagged=range(1, 53)))
+    assert not [a for a in diff(current, pvids, d) if a[1] == 40]
+
+
+def test_diff_moves_pvid_before_leaving_the_old_vlan():
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    pvids[7] = 21  # port 7's PVID never moved off the old VLAN
+    actions = diff(current, pvids, d)
+    assert (actions.index(("pvid", 7, 2207))
+            < actions.index(("membership", 21, 7, VlanMode.EXCLUDED)))
+
+
+def test_foreign_memberships():
+    d = desired_state(SPECS, 2)
+    current, _ = welland_switch2_like(d)
+    found = foreign_memberships(current, d)
+    assert found[41] == [5] and found[48] == [121] and found[7] == [21]
+    assert set(found) == set(range(1, 49))
+    converged = [v for v in current if v.vlan_id not in (5, 21, 121)]
+    assert foreign_memberships(converged, d) == {}
+
+
+def test_diff_removes_a_board_port_from_another_boards_vlan():
+    # the isolation that matters most: board 7 able to reach board 8
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    current = [dataclasses.replace(v, member_ports=v.member_ports | {7},
+                                   untagged_ports=v.untagged_ports | {7})
+               if v.vlan_id == 2208 else v for v in current]
+    assert ("membership", 2208, 7, VlanMode.EXCLUDED) in diff(current, pvids, d)
+
+
+def test_diff_leaves_a_stale_vlan_before_deleting_it():
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    current.append(vinfo(2199, "stale", member={7}, untagged={7}))
+    actions = diff(current, pvids, d)
+    assert (actions.index(("membership", 2199, 7, VlanMode.EXCLUDED))
+            < actions.index(("delete_vlan", 2199)))
+
+
+def test_diff_writes_the_management_vlan_last():
+    specs = [dataclasses.replace(s, management_vlan=5) for s in SPECS]
+    d = desired_state(specs, 2)
+    current, pvids = welland_switch2_like(d)
+    assert diff(current, pvids, d)[-1] == ("membership", 5, 41, VlanMode.EXCLUDED)
+
+
+@pytest.mark.parametrize("change", [
+    {"gateway_trunk_port": 47}, {"downstream_trunk_ports": (48,)},
+    {"house_uplink_port": 1}])
+def test_a_trunk_or_uplink_among_the_board_ports_is_refused(change):
+    specs = [SPECS[0], dataclasses.replace(SPECS[1], **change)]
+    with pytest.raises(ValueError, match="switch 2: port .* also an access port"):
+        desired_state(specs, 2)
