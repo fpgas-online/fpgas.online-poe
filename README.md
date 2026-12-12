@@ -153,7 +153,8 @@ Converges a Netgear PoE switch's VLAN config (VLAN-per-port isolation for the
 FPGA network) to the desired state derived from a YAML `switches:` config —
 the same schema as the infra repo's host_vars `switches:` list (keys:
 `index, model, mgmt_host, access_ports, gateway_trunk_port,
-downstream_trunk_ports, house_uplink_port`).
+downstream_trunk_ports, house_uplink_port`, and `management_vlan`, the VLAN the
+switch is managed in, which is then written last).
 
 ```
 fpgas-switch-setup --config FILE --switch N [--apply] [--community STR] [--host HOST]
@@ -168,11 +169,15 @@ fpgas-switch-setup --config FILE --switch N [--apply] [--community STR] [--host 
 Check mode (the default) prints each pending action and never writes to the
 switch. VLANs are created and deleted only in 2101-2348. A board (access) port
 is made an untagged member of its own VLAN and removed from every other VLAN,
-whatever its ID, tagged or untagged. Trunk and uplink ports' memberships in
-VLANs outside 2101-2348 are never touched.
+whatever its ID, tagged or untagged. A trunk or uplink port inside the
+`access_ports` range is refused before the switch is contacted.
 
-After `--apply` the switch is read back; if it still differs from the plan the
-remaining actions are printed and the run fails.
+`--apply` prints each action once it is done. Removing a board port rewrites the
+VLAN's whole port list, so after each membership write the trunk and uplink ports
+are compared with what they were; if one changed, it is put back and the run
+stops. A write that answered with an error but took effect does not stop the run.
+At the end the switch is read back, board ports also from the live VLAN table.
+Nothing is saved to the switch's startup configuration (#27).
 
 **Exit codes:**
 
@@ -180,8 +185,8 @@ remaining actions are printed and the run fails.
 |------|---------|
 | `0` | In sync (check mode, nothing pending) or applied cleanly |
 | `2` | Drift found in check mode (nothing was written) -- pairs with Ansible's `changed_when: rc == 2` |
-| `1` | Error (bad config, missing community, etc.) |
-| `3` | Applied, but the switch read back afterwards still differs from the plan |
+| `1` | Error: bad config, missing community, switch not answering, or a write it did not carry out. Actions printed before it are done |
+| `3` | The switch was written to and is not as planned: a trunk or uplink port changed, it could not be read after a write, or it still differs at the end. stderr says which |
 
 Example, against a local `ngsw serve` mock:
 
