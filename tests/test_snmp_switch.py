@@ -927,8 +927,10 @@ class ScriptedPort:
 
     def __init__(self, answers):
         self.answers = list(answers)
+        self.sent = []  # the `on` of every set(), in order
 
     def set(self, on):
+        self.sent.append(on)
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -940,14 +942,35 @@ def scripted(switch_2_untouchable, monkeypatch, no_release):
     monkeypatch.setattr(views.time, "sleep", lambda seconds: None)
 
     def use(*answers):
-        monkeypatch.setattr(views, "open_port", lambda ref: ScriptedPort(answers))
+        port = ScriptedPort(answers)
+        monkeypatch.setattr(views, "open_port", lambda ref: port)
+        return port
     return use
 
 
-def test_a_reset_whose_off_the_switch_did_not_take_releases_nothing(scripted, no_release):
-    scripted("on", "on")  # the switch answers "on" to the off
-    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 200
+def test_a_reset_whose_off_the_switch_did_not_take_is_a_502_that_resets_nothing(scripted, no_release):
+    port = scripted("on", "on")  # the switch answers "on" to the off
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert r.status_code == 502
+    assert "did not switch" in r.json()["error"] and "nothing was reset" in r.json()["error"]
+    assert port.sent == [False, True]  # the on is still sent
     assert no_release == []
+    assert caches["poe-rate-limit"]._cache == {}  # the claim was released
+    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 502  # not a 429
+
+
+def test_a_reset_whose_on_reads_back_as_nothing_is_not_a_success(scripted, no_release):
+    scripted("off", *[None] * views.ON_ATTEMPTS)
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert r.status_code == 502 and "The port may be off" in r.json()["error"]
+    assert caches["poe-rate-limit"]._cache == {}
+
+
+def test_a_failure_text_for_the_visitor_never_carries_the_switchs_error(scripted):
+    scripted(*[OSError(f"connect to {ADDRESS} failed")] * (views.ON_ATTEMPTS + 1))
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert r.status_code == 502 and ADDRESS not in r.json()["error"]
+    assert "The port may be off" in r.json()["error"]
 
 
 def test_a_reset_whose_on_failed_still_releases_the_board_lost_power(scripted, no_release):
@@ -1222,3 +1245,76 @@ def test_a_port_the_switch_does_not_list_as_poe_is_a_502_not_a_null(switch_2, mo
     monkeypatch.setattr(switches.SyncSwitch, "get_poe", lambda self: [])
     r = post(path, {"port": str(PORT), "switch": 2} | body)
     assert r.status_code == 502 and "not listed" in r.json()["error"]
+
+
+# --- the board page is told after the switch is done, and a page that cannot be told changes nothing ---------
+
+class HungLayer:
+    async def group_send(self, group, message):
+        await asyncio.sleep(3600)
+
+
+class BrokenLayer:
+    async def group_send(self, group, message):
+        raise ConnectionError(f"redis at {ADDRESS} is down")
+
+
+@pytest.fixture(params=["broken", "hung", "missing"])
+def board_page_down(request, monkeypatch):
+    layer = {"broken": BrokenLayer(), "hung": HungLayer(), "missing": None}[request.param]
+    monkeypatch.setattr(views, "get_channel_layer", lambda: layer)
+    monkeypatch.setattr(views, "BOARD_PAGE_SECONDS", 0.05)
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_the_on(scripted, no_release, board_page_down, caplog):
+    port = scripted("off", "on")
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert (r.status_code, r.json()) == (200, {str(PORT): ["off", "on"]})
+    assert port.sent == [False, True]
+    assert no_release == [(2, PORT, "power-cycle")]
+    assert any(r.exc_info for r in caplog.records)  # logged, not raised
+    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 429  # the claim is held as for a cycle
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_the_sites_own_cycle(scripted, board_page_down):
+    port = scripted("off", "on")
+    assert views.cycle_port(2, PORT, WHY) == ["off", "on"]
+    assert port.sent == [False, True]
+
+
+def test_a_board_page_that_cannot_be_told_still_leaves_a_failed_cycle_released(scripted, board_page_down):
+    scripted("off", *[TimeoutError("no answer")] * views.ON_ATTEMPTS)
+    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 502
+    assert caches["poe-rate-limit"]._cache == {}
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_a_power_answer(scripted, no_release, board_page_down):
+    scripted("off")
+    assert confirmed(power({"switch": 2, "port": PORT, "on": False})) == {"state": "off", "next_in": 10}
+    assert no_release == [(2, PORT, "power-off")]
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_a_link_answer(switch_2, board_page_down):
+    assert confirmed(link({"switch": 2, "port": PORT, "enabled": False})) == {"link": "disabled", "next_in": 10}
+
+
+def test_the_board_page_is_told_only_after_the_switch_is_done(scripted, no_release, monkeypatch):
+    seen = []
+    port = scripted("off", "on")
+    real_set = port.set
+    port.set = lambda on: (seen.append(("switch", on)), real_set(on))[1]
+    monkeypatch.setattr(views, "tell_board_page", lambda ref, line: seen.append(("page", line)))
+    views.cycle_port(2, PORT, WHY)
+    assert seen == [("switch", False), ("switch", True),
+                    ("page", f"snmp: power cycle: {WHY}"), ("page", "snmp: set power off"),
+                    ("page", "snmp: set power on")]
+
+
+# --- no community: nothing is claimed, whichever view ------------------------------------------------------------
+
+@pytest.mark.parametrize("path, body", [("/toggle", {}), ("/power", {"on": False}), ("/link", {"enabled": False})])
+def test_without_a_community_nothing_is_claimed(switch_2_untouchable, monkeypatch, path, body):
+    monkeypatch.delenv("FPGAS_SWITCH_COMMUNITY_2")
+    r = post(path, {"switch": 2, "port": PORT} | body)
+    assert r.status_code == 503 and "community" in r.json()["error"]
+    assert caches["poe-rate-limit"]._cache == {}
