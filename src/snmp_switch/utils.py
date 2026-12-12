@@ -29,73 +29,63 @@ def read_state(what, errorIndication, errorStatus, errorIndex, varBinds):
         raise SnmpError(f'{what}: the answer {varBinds!r} is neither on nor off') from e
 
 
+class PoeConfigError(Exception):
+    """The service is not (fully) configured for PoE control. The message names the variable, never its value.
+    (Defined here because switches.py imports this module, not the other way round.)"""
+
+
+# the snmpget.py names of the protocols (-a, -x), mapped to pysnmp's constants; a name pysnmp has no constant for is
+# not here, and is refused rather than turned into None
+AUTH_PROTOCOLS = {
+    'NoAuth': v3arch.asyncio.USM_AUTH_NONE,
+    'MD5':    v3arch.asyncio.USM_AUTH_HMAC96_MD5,
+    'SHA':    v3arch.asyncio.USM_AUTH_HMAC96_SHA,
+    'SHA224': v3arch.asyncio.USM_AUTH_HMAC128_SHA224,
+    'SHA256': v3arch.asyncio.USM_AUTH_HMAC192_SHA256,
+    'SHA384': v3arch.asyncio.USM_AUTH_HMAC256_SHA384,
+    'SHA512': v3arch.asyncio.USM_AUTH_HMAC384_SHA512,
+}
+PRIV_PROTOCOLS = {
+    'NoPriv':     v3arch.asyncio.USM_PRIV_NONE,
+    '3DES':       v3arch.asyncio.USM_PRIV_CBC168_3DES,
+    'AES':        v3arch.asyncio.USM_PRIV_CFB128_AES,  # net-snmp's plain AES is AES-128
+    'AES128':     v3arch.asyncio.USM_PRIV_CFB128_AES,
+    'AES192':     v3arch.asyncio.USM_PRIV_CFB192_AES,
+    'AES192BLMT': v3arch.asyncio.USM_PRIV_CFB192_AES_BLUMENTHAL,
+    'AES256':     v3arch.asyncio.USM_PRIV_CFB256_AES,
+    'AES256BLMT': v3arch.asyncio.USM_PRIV_CFB256_AES_BLUMENTHAL,
+    'DES':        v3arch.asyncio.USM_PRIV_CBC56_DES,
+}
+
+
+def _required(name):
+    value = os.environ.get(name)
+    if not value:
+        raise PoeConfigError(f'{name} is not set')
+    return value
+
+
+def _protocol(name, table):
+    chosen = _required(name)
+    if chosen not in table:
+        raise PoeConfigError(f'{name} is not one of: {", ".join(table)}')
+    return table[chosen], chosen
+
+
 def mk_params():
-    # construct params: a dictionary of parameters
-    # everything except the switch port number
-
-    # the keys are the parameter names used by
-    # snmp_get_state(), snmp_set_state(),
-    # which follows hlapi.UsmUserData, etc.
-
-    # The source of truth is the swich config page,
-    # copied to strings in ansible inventory.
-    # the protocol deails get mapped to pysnmp.hlapi constants
-    # and what physical ports are used.
-
-    # put all the snmp parameters in params dict and return it
-    params = {}
-
-    # get local switch settings and secrets from env vars
-    for k in (
-        'host',
-        'username',
-        'authKey',
-        'privKey',
-        'oid',
-        ):
-            ev_name = f'SNMP_SWITCH_{k.upper()}'
-            ev_val = os.environ.get(ev_name)
-            # print(f"{ev_name=} {ev_val=}")
-            params[k] = ev_val
-
-    # these protocol deails get mapped to pysnmp.hlapi constants:
-    # authProtocol, privProtocol
-
-    """
-    ansible inventory will use the strings used by snmpget.py:
-    -a AUTH-PROTOCOL      authentication protocol ID (MD5|SHA|SHA224|SHA256|SHA384|SHA512)
-
-    map those cli strings to pysnmp.hlapi constants:
-    """
-
-    k = os.environ.get('SNMP_SWITCH_AUTH_PROTOCOL')
-    params['authProtocol'] = {
-        'NoAuth': v3arch.asyncio.USM_AUTH_NONE,
-        'MD5':    v3arch.asyncio.USM_AUTH_HMAC96_MD5,
-        'SHA':    v3arch.asyncio.USM_AUTH_HMAC96_MD5,
-        'SHA224': v3arch.asyncio.USM_AUTH_HMAC128_SHA224,
-        'SHA256': v3arch.asyncio.USM_AUTH_HMAC192_SHA256,
-        'SHA384': v3arch.asyncio.USM_AUTH_HMAC256_SHA384,
-        'SHA512': v3arch.asyncio.USM_AUTH_HMAC384_SHA512,
-        }[k]
-
-    """
-    same for
-   -x PRIV-PROTOCOL      privacy protocol ID (3DES|AES|AES128|AES192|AES192BLMT|AES256|AES256BLMT|DES)
-    """
-
-    k = os.environ.get('SNMP_SWITCH_PRIV_PROTOCOL')
-    params['privProtocol'] = {
-        'NoPriv':     v3arch.asyncio.USM_AUTH_HMAC384_SHA512,
-        '3DES':       v3arch.asyncio.USM_PRIV_CBC168_3DES,
-        'AES':        None,
-        'AES128':     v3arch.asyncio.USM_PRIV_CFB128_AES,
-        'AES192':     v3arch.asyncio.USM_PRIV_CFB192_AES,
-        'AES192BLMT': None,
-        'AES256':     v3arch.asyncio.USM_PRIV_CFB256_AES,
-        'AES256BLMT': None,
-        'DES':        v3arch.asyncio.USM_PRIV_CBC56_DES,
-        }[k]
+    """The parameters of snmp_get_state() and snmp_set_state() (all but the port) from the SNMP_SWITCH_* environment
+    variables, which the ansible inventory sets from the switch's config page. PoeConfigError, naming the variable
+    (never its value), when one is missing or names a protocol there is no constant for. The keys are only required
+    by a protocol that uses them."""
+    params = {
+        'host': _required('SNMP_SWITCH_HOST'),
+        'username': _required('SNMP_SWITCH_USERNAME'),
+        'oid': _required('SNMP_SWITCH_OID'),
+    }
+    params['authProtocol'], auth = _protocol('SNMP_SWITCH_AUTH_PROTOCOL', AUTH_PROTOCOLS)
+    params['authKey'] = os.environ.get('SNMP_SWITCH_AUTHKEY') if auth == 'NoAuth' else _required('SNMP_SWITCH_AUTHKEY')
+    params['privProtocol'], priv = _protocol('SNMP_SWITCH_PRIV_PROTOCOL', PRIV_PROTOCOLS)
+    params['privKey'] = os.environ.get('SNMP_SWITCH_PRIVKEY') if priv == 'NoPriv' else _required('SNMP_SWITCH_PRIVKEY')
 
     # port is the rj45 port on the 24 or 48 or howmanyever port switch.
     # not tcp/udp port.  (which seems to be udp 161)
@@ -103,6 +93,7 @@ def mk_params():
     params['port'] = None
 
     return params
+
 
 async def snmp_get_state(host, username, authKey, privKey, oid, port,
         authProtocol, privProtocol):
@@ -210,7 +201,7 @@ def get_args():
 def test_mkparams(args):
     params = mk_params()
     params['port'] = args.port
-    pprint(params)
+    pprint({k: '***' if k in ('authKey', 'privKey') and v else v for k, v in params.items()})
     # o = asyncio.get_event_loop().run_until_complete(snmp_get_state( **params ))
     # o = asyncio.run( snmp_get_state(**params) )
     # pprint(o)
@@ -244,7 +235,7 @@ def main():
             test(args)
         else:
             main2(args)
-    except SnmpError as e:
+    except (SnmpError, PoeConfigError) as e:
         print(f'error: {e}', file=sys.stderr)
         return 1
     return 0

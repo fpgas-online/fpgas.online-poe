@@ -24,17 +24,13 @@ from dataclasses import dataclass
 from asgiref.sync import async_to_sync
 from netgear_switch import SyncSwitch, get_model
 
-from snmp_switch.utils import SnmpError, mk_params, snmp_get_state, snmp_set_state
+from snmp_switch.utils import PoeConfigError, SnmpError, mk_params, snmp_get_state, snmp_set_state
 from switch_setup.cli import load_specs
 from switch_setup.plan import SwitchSpec
 
 CONFIG_ENV = "FPGAS_SWITCHES_CONFIG"
 COMMUNITY_ENV = "FPGAS_SWITCH_COMMUNITY"
 LEGACY_HOST_ENV = "SNMP_SWITCH_HOST"
-
-
-class PoeConfigError(Exception):
-    """The service is not (fully) configured for PoE control."""
 
 
 class PoeRequestError(Exception):

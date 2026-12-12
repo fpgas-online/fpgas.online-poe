@@ -1318,3 +1318,78 @@ def test_without_a_community_nothing_is_claimed(switch_2_untouchable, monkeypatc
     r = post(path, {"switch": 2, "port": PORT} | body)
     assert r.status_code == 503 and "community" in r.json()["error"]
     assert caches["poe-rate-limit"]._cache == {}
+
+
+# --- utils.mk_params: the legacy switch's SNMPv3 settings ----------------------------------------------------------
+
+SECRET = "s3cret-value"
+asyncio_v3 = v3arch.asyncio
+
+
+@pytest.fixture()
+def snmp_env(monkeypatch):
+    for name, value in {"HOST": ADDRESS, "USERNAME": "u", "OID": "1.3.6", "AUTH_PROTOCOL": "MD5", "AUTHKEY": SECRET,
+                        "PRIV_PROTOCOL": "DES", "PRIVKEY": SECRET}.items():
+        monkeypatch.setenv(f"SNMP_SWITCH_{name}", value)
+    return monkeypatch
+
+
+@pytest.mark.parametrize("auth, priv, want_auth, want_priv", [
+    ("MD5", "DES", asyncio_v3.USM_AUTH_HMAC96_MD5, asyncio_v3.USM_PRIV_CBC56_DES),  # production
+    ("SHA512", "AES128", asyncio_v3.USM_AUTH_HMAC384_SHA512, asyncio_v3.USM_PRIV_CFB128_AES),  # production
+    ("SHA", "AES", asyncio_v3.USM_AUTH_HMAC96_SHA, asyncio_v3.USM_PRIV_CFB128_AES),
+    ("NoAuth", "NoPriv", asyncio_v3.USM_AUTH_NONE, asyncio_v3.USM_PRIV_NONE),
+    ("SHA256", "AES192BLMT", asyncio_v3.USM_AUTH_HMAC192_SHA256, asyncio_v3.USM_PRIV_CFB192_AES_BLUMENTHAL),
+    ("SHA384", "AES256BLMT", asyncio_v3.USM_AUTH_HMAC256_SHA384, asyncio_v3.USM_PRIV_CFB256_AES_BLUMENTHAL),
+    ("SHA224", "3DES", asyncio_v3.USM_AUTH_HMAC128_SHA224, asyncio_v3.USM_PRIV_CBC168_3DES),
+])
+def test_the_protocols_map_to_the_constants_pysnmp_has(snmp_env, auth, priv, want_auth, want_priv):
+    snmp_env.setenv("SNMP_SWITCH_AUTH_PROTOCOL", auth)
+    snmp_env.setenv("SNMP_SWITCH_PRIV_PROTOCOL", priv)
+    params = utils.mk_params()
+    assert (params["authProtocol"], params["privProtocol"]) == (want_auth, want_priv)
+    assert (params["host"], params["username"], params["oid"]) == (ADDRESS, "u", "1.3.6")
+
+
+@pytest.mark.parametrize("name", ["HOST", "USERNAME", "OID", "AUTH_PROTOCOL", "PRIV_PROTOCOL", "AUTHKEY", "PRIVKEY"])
+def test_a_missing_setting_names_the_variable(snmp_env, name):
+    snmp_env.delenv(f"SNMP_SWITCH_{name}")
+    with pytest.raises(utils.PoeConfigError, match=f"SNMP_SWITCH_{name} is not set"):
+        utils.mk_params()
+
+
+@pytest.mark.parametrize("name", ["AUTH_PROTOCOL", "PRIV_PROTOCOL"])
+def test_a_protocol_there_is_no_constant_for_is_refused_without_its_value(snmp_env, name):
+    snmp_env.setenv(f"SNMP_SWITCH_{name}", SECRET)
+    with pytest.raises(utils.PoeConfigError, match=f"SNMP_SWITCH_{name} is not one of") as e:
+        utils.mk_params()
+    assert SECRET not in str(e.value)
+
+
+def test_a_key_is_not_needed_by_no_auth_and_no_priv(snmp_env):
+    snmp_env.setenv("SNMP_SWITCH_AUTH_PROTOCOL", "NoAuth")
+    snmp_env.setenv("SNMP_SWITCH_PRIV_PROTOCOL", "NoPriv")
+    snmp_env.delenv("SNMP_SWITCH_AUTHKEY")
+    snmp_env.delenv("SNMP_SWITCH_PRIVKEY")
+    assert utils.mk_params()["privProtocol"] == asyncio_v3.USM_PRIV_NONE
+
+
+def test_an_unconfigured_legacy_switch_is_a_503_naming_the_variable(snmp_env):
+    snmp_env.delenv("SNMP_SWITCH_OID")
+    policy.OFFERED.add((None, 9))
+    r = post("/status", {"port": "9"})
+    assert r.status_code == 503 and "SNMP_SWITCH_OID" in r.json()["error"]
+
+
+def test_the_utils_cli_test_option_prints_no_secret(snmp_env, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["utils.py", "--test", "9"])
+    assert utils.main() == 0
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err and "authKey" in out.out
+
+
+def test_the_utils_cli_names_a_missing_variable_and_fails(snmp_env, monkeypatch, capsys):
+    snmp_env.delenv("SNMP_SWITCH_HOST")
+    monkeypatch.setattr("sys.argv", ["utils.py", "9"])
+    assert utils.main() == 1
+    assert "SNMP_SWITCH_HOST" in capsys.readouterr().err
