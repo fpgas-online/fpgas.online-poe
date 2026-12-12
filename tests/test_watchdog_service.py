@@ -292,7 +292,7 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
     switches = tmp_path / "switches.yml"
     switches.write_text(textwrap.dedent("""
         switches:
-          - index: 9
+          - index: 3
             model: s3300
             mgmt_host: 127.0.0.1:1
             access_ports: 48
@@ -309,12 +309,12 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
         state_dir: {tmp_path}
         nfs_root: {tmp_path}/root
     """))
-    monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_9", "public")
+    monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_3", "public")
     wd = Watchdog(load_config(str(watchdog_yml)), probe=all_ok(), sleep=lambda s: None)
     with caplog.at_level(logging.ERROR):
         d = wd.sweep()
     assert d.occupied == 0
-    assert any("switch 9" in r.message for r in caplog.records)
+    assert any("switch 3" in r.message for r in caplog.records)
 
 
 def test_the_first_look_names_a_board_that_does_not_answer(config_path, tmp_path, monkeypatch, caplog):
