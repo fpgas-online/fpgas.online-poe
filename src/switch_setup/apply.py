@@ -13,13 +13,14 @@ from netgear_switch import SyncSwitch
 from netgear_switch.errors import NetgearSwitchError
 from netgear_switch.models import VLANInfo, VlanMode
 from netgear_switch.protocols.snmp import oids
-from netgear_switch.protocols.snmp.client import SnmpClient
+from netgear_switch.protocols.snmp.client import SnmpClient, SnmpError
 from netgear_switch.protocols.snmp.parse import parse_vlans
 
 from .plan import (
     OWN_RANGE,
     Action,
     SwitchSpec,
+    absent_from_own_vlan,
     desired_state,
     diff,
     foreign_memberships,
@@ -40,15 +41,19 @@ class NotConverged(ApplyError):
     """The switch still differs from the plan, after an apply or, in the live
     VLAN table only, with nothing left to write."""
 
-    def __init__(self, remaining: list[Action], foreign: dict[int, list[int]]):
+    def __init__(self, remaining: list[Action], foreign: dict[int, list[int]],
+                 absent: dict[int, int]):
         self.remaining = remaining
         self.foreign = foreign
+        self.absent = absent
         lines = [f"switch not converged: "
                  f"{len(remaining)} action(s) still pending"]
         lines += [f"  pending: {' '.join(map(str, act))}" for act in remaining]
         lines += [f"  board port {port} is still a member of VLAN(s) "
                   f"{', '.join(map(str, vids))} besides its own"
                   for port, vids in sorted(foreign.items())]
+        lines += [f"  board port {port} is not an untagged member of its own "
+                  f"VLAN {vid}" for port, vid in sorted(absent.items())]
         super().__init__("\n".join(lines))
 
 
@@ -62,8 +67,11 @@ def live_vlans(client: SnmpClient) -> list[VLANInfo]:
 
     Compare board ports only: a LAG's member ports are in the configured table
     and not in this one (welland switch 1, ports 49 and 51)."""
-    return parse_vlans((), (), (), client.walk(oids.IF_TYPE),
-                       client.walk(oids.DOT1Q_VLAN_CURRENT_EGRESS),
+    egress = client.walk(oids.DOT1Q_VLAN_CURRENT_EGRESS)
+    if not egress:  # how the library's walk gives a table that is not there
+        raise SnmpError("the switch gives no live VLAN table "
+                        "(dot1qVlanCurrentTable): isolation is not checked")
+    return parse_vlans((), (), (), client.walk(oids.IF_TYPE), egress,
                        client.walk(oids.DOT1Q_VLAN_CURRENT_UNTAGGED))
 
 
@@ -201,12 +209,15 @@ def _check_result(sw: SyncSwitch, desired, infra: InfraPorts,
                for vid, port, was, now in changed] + ["  NOT put back"]))
     remaining = diff(after, dict(sw.get_pvids()), desired)
     foreign = foreign_memberships(after, desired)
+    absent = absent_from_own_vlan(after, desired)
     if client is not None and not remaining:
         for attempt in range(LIVE_TRIES):
             if attempt:
                 time.sleep(LIVE_WAIT)
-            foreign = foreign_memberships(live_vlans(client), desired)
-            if not foreign:
+            live = live_vlans(client)
+            foreign = foreign_memberships(live, desired)
+            absent = absent_from_own_vlan(live, desired)
+            if not foreign and not absent:
                 break
-    if remaining or foreign:
-        raise NotConverged(remaining, foreign)
+    if remaining or foreign or absent:
+        raise NotConverged(remaining, foreign, absent)

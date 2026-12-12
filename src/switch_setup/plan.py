@@ -103,6 +103,22 @@ def foreign_memberships(current_vlans: list[VLANInfo],
     return found
 
 
+def absent_from_own_vlan(current_vlans: list[VLANInfo],
+                         desired: DesiredState) -> dict[int, int]:
+    """Board port -> its own VLAN, for each one that is not an untagged member.
+
+    That takes BOTH the egress (member) set AND the untagged set. Some models
+    (gsm7252ps) default every VLAN's untagged bitmap to all ports while the
+    egress bitmap is empty, so checking untagged_ports alone wrongly concludes
+    the port is a member and never adds it to egress -- leaving the port unable
+    to receive frames (DHCP OFFER never egresses to it).
+    """
+    by_id = {v.vlan_id: v for v in current_vlans}
+    return {port: vid for port, vid in sorted(desired.untagged.items())
+            if vid not in by_id
+            or port not in by_id[vid].member_ports & by_id[vid].untagged_ports}
+
+
 def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
          desired: DesiredState) -> list[Action]:
     """Actions to converge, in an order that never strands a port:
@@ -139,17 +155,8 @@ def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
             if cur is None or port not in cur.tagged_ports:
                 trunk.append(("membership", vid, port, VlanMode.TAGGED))
 
-    for port, vid in sorted(desired.untagged.items()):
-        cur = by_id.get(vid)
-        # A port is a real untagged member only when it is in BOTH the egress
-        # (member) set AND the untagged set. Some models (gsm7252ps) default
-        # every VLAN's untagged bitmap to all-ports while the egress bitmap is
-        # empty, so checking untagged_ports alone wrongly concludes the port is
-        # already a member and never adds it to egress -- leaving the access
-        # port unable to receive frames (DHCP OFFER never egresses to it).
-        if (cur is None or port not in cur.member_ports
-                or port not in cur.untagged_ports):
-            access.append(("membership", vid, port, VlanMode.UNTAGGED))
+    for port, vid in absent_from_own_vlan(current_vlans, desired).items():
+        access.append(("membership", vid, port, VlanMode.UNTAGGED))
 
     for port, vid in sorted(desired.pvids.items()):
         if current_pvids.get(port) != vid:

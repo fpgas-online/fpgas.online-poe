@@ -13,7 +13,12 @@ from netgear_switch.models import VlanMode
 from netgear_switch.transport.sync.snmp_netsnmp_cli import NetsnmpCliClient
 
 from switch_setup.apply import converge, live_vlans
-from switch_setup.plan import SwitchSpec, desired_state, foreign_memberships
+from switch_setup.plan import (
+    SwitchSpec,
+    absent_from_own_vlan,
+    desired_state,
+    foreign_memberships,
+)
 from tests.walk_runner import FIXTURES, WalkRunner
 
 # welland's `switches:` (fpgas.online-infra host_vars), without the addresses
@@ -48,6 +53,7 @@ def test_the_live_table_agrees_with_the_configured_one_for_every_board_port():
         desired = desired_state(SPECS, spec.index)
         assert (foreign_memberships(live_vlans(client), desired)
                 == foreign_memberships(sw.get_vlans(), desired) != {})
+        assert absent_from_own_vlan(live_vlans(client), desired) == {}
 
 
 def test_switch_1_plan_is_the_40_board_ports_leaving_vlan_21():
