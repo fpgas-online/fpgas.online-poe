@@ -986,7 +986,7 @@ def test_a_reset_whose_off_failed_releases_nothing(scripted, no_release):
 
 
 def test_an_off_the_switch_answers_on_releases_nothing(scripted, no_release):
-    scripted("on")
+    scripted("on", "on")
     assert confirmed(post("/power", {"switch": 2, "port": PORT, "on": False})) == {"state": "on", "next_in": 0}
     assert no_release == []
     # the port is as it was, so it is not held: the off can be tried again at once
@@ -994,7 +994,7 @@ def test_an_off_the_switch_answers_on_releases_nothing(scripted, no_release):
 
 
 def test_an_on_the_switch_answers_off_holds_nothing(scripted, no_release):
-    scripted("off")
+    scripted("off", "off")
     assert confirmed(post("/power", {"switch": 2, "port": PORT, "on": True})) == {"state": "off", "next_in": 0}
     # the port is as it was, so it is not held: the on can be tried again at once
     assert post("/power", {"switch": 2, "port": PORT, "on": True}).status_code == 200
@@ -1289,7 +1289,7 @@ def test_a_board_page_that_cannot_be_told_still_leaves_a_failed_cycle_released(s
 
 
 def test_a_board_page_that_cannot_be_told_does_not_stop_a_power_answer(scripted, no_release, board_page_down):
-    scripted("off")
+    scripted("off", "off")
     assert confirmed(power({"switch": 2, "port": PORT, "on": False})) == {"state": "off", "next_in": 10}
     assert no_release == [(2, PORT, "power-off")]
 
