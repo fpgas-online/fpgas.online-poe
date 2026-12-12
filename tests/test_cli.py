@@ -76,7 +76,7 @@ def run_main(monkeypatch, tmp_path, converge=None, gateway=49):
 
 
 @pytest.mark.parametrize("error, code", [
-    (NotConverged([("pvid", 2, 2202)], {}), 3),
+    (NotConverged([("pvid", 2, 2202)], {}, {}), 3),
     (InfraPortsChanged("trunk port changed"), 3),
     (WriteVerificationError("did not verify", before=None, after=None), 1),
 ])
