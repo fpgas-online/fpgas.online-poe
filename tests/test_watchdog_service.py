@@ -1,6 +1,10 @@
 """One whole sweep: enumerate, probe, decide, cycle, log."""
 
 import logging
+import os
+import signal
+import subprocess
+import sys
 import textwrap
 from concurrent.futures import ThreadPoolExecutor
 
@@ -27,6 +31,7 @@ def virtual_switch():
 
 @pytest.fixture()
 def config_path(virtual_switch, tmp_path, monkeypatch):
+    (tmp_path / "root/etc").mkdir(parents=True)
     switches = tmp_path / "switches.yml"
     switches.write_text(textwrap.dedent(f"""
         switches:
@@ -45,6 +50,7 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         ssh_key: /k
         known_hosts: /kh
         state_dir: {tmp_path}
+        nfs_root: {tmp_path}/root
         poe_off_seconds: 30
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
@@ -170,7 +176,7 @@ def test_a_cycle_is_logged_with_the_board_and_the_reason(config_path, caplog):
 def test_a_failed_cycle_still_starts_its_boot_grace(config_path, monkeypatch):
     """The finally in cycle() must run even when cycle_port raises, so a port
     that will not come back is not hammered every sweep."""
-    wd = watchdog(config_path, all_ok())
+    wd = watchdog(config_path, all_dead({44}))
     monkeypatch.setattr(
         "fleet_watchdog.service.cycle_port",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dwell interrupted")),
@@ -182,10 +188,9 @@ def test_a_failed_cycle_still_starts_its_boot_grace(config_path, monkeypatch):
 
 def test_a_failed_cycle_attempts_to_restore_power(config_path, monkeypatch, caplog):
     """A cycle that dies between the off and the on leaves the port dark. The
-    next sweep's scan now finds it admin-disabled and recovers it (see
-    test_watchdog_recovery), but that is up to five minutes away, so cycle()
-    still makes an immediate best-effort attempt."""
-    wd = watchdog(config_path, all_ok())
+    next sweep switches it on (see test_watchdog_power), but that is up to five
+    minutes away, so cycle() tries at once."""
+    wd = watchdog(config_path, all_dead({44}))
     monkeypatch.setattr(
         "fleet_watchdog.service.cycle_port",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dwell interrupted")),
@@ -200,7 +205,7 @@ def test_a_failed_cycle_attempts_to_restore_power(config_path, monkeypatch, capl
 def test_a_failed_cycle_that_cannot_restore_power_says_so(config_path, monkeypatch, caplog):
     """When even the restore attempt fails, the operator needs a message that
     says power may genuinely be off and how to recover it by hand."""
-    wd = watchdog(config_path, all_ok())
+    wd = watchdog(config_path, all_dead({44}))
     monkeypatch.setattr(
         "fleet_watchdog.service.cycle_port",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dwell interrupted")),
@@ -223,8 +228,8 @@ def test_the_signal_handler_sets_the_shutdown_flag(config_path):
 
 
 def test_run_exits_immediately_when_shutdown_is_already_set(config_path):
-    """The role's own handler restarts this service on any config, env or
-    unit change, which sends SIGTERM. run() must actually stop, not just
+    """The role's own handler restarts this service on a change of its config
+    or its unit, which sends SIGTERM. run() must actually stop, not just
     record that it was asked to."""
     wd = watchdog(config_path, all_ok())
     wd._shutdown = True
@@ -240,7 +245,7 @@ def test_run_sleeps_the_remaining_interval_between_sweeps(config_path):
     clocks = iter([0.0, 5.0, 12.0, 14.0])
     wd.clock = lambda: next(clocks)
     sleeps = []
-    wd.sleep = lambda s: sleeps.append(s)
+    wd.wait = lambda s: sleeps.append(s)
 
     calls = []
 
@@ -263,7 +268,7 @@ def test_a_raising_sweep_exits_rather_than_looping_forever(config_path, caplog):
     could tell. Exiting hands the problem to systemd, which can escalate to a
     `failed` unit."""
     wd = watchdog(config_path, all_ok())
-    wd.sleep = lambda s: None
+    wd.wait = lambda s: None
 
     def fake_sweep(dry_run=False):
         raise RuntimeError("switches.yml is corrupt")
@@ -282,6 +287,7 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
     `monkeypatch.setattr(Watchdog, "switch", raises)` where `raises` throws
     OSError. The behaviour under test is that one switch's failure is logged
     and skipped, not how the failure is produced."""
+    (tmp_path / "root/etc").mkdir(parents=True)
     switches = tmp_path / "switches.yml"
     switches.write_text(textwrap.dedent("""
         switches:
@@ -300,6 +306,7 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
         ssh_key: /k
         known_hosts: /kh
         state_dir: {tmp_path}
+        nfs_root: {tmp_path}/root
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_9", "public")
     wd = Watchdog(load_config(str(watchdog_yml)), probe=all_ok(), sleep=lambda s: None)
@@ -359,3 +366,78 @@ def test_the_cli_refuses_to_learn_from_the_stand_in_probe(config_path):
     """It calls every powered port reachable, so every one would become ours."""
     with pytest.raises(SystemExit, match="needs --dry-run"):
         main(["--config", config_path, "--once", "--probe-command", "true"])
+
+
+# -- the real program, and real signals -------------------------------------
+
+
+@pytest.fixture()
+def program(config_path, tmp_path):
+    """Starts the service as systemd does, with an ssh that finds every board well."""
+    ssh = tmp_path / "bin/ssh"
+    ssh.parent.mkdir()
+    ssh.write_text(
+        "#!/bin/sh\necho 99999.0 1\n"
+        "printf 'LoadState=not-found\\nActiveState=inactive\\nSubState=dead\\n"
+        "Result=success\\nExecMainStatus=0\\n'\n"
+    )
+    ssh.chmod(0o755)
+    started = []
+
+    def start(until):
+        """Returns once the service has written a line with `until` in it."""
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", "import sys; from fleet_watchdog.cli import main; sys.exit(main())",
+             "--config", config_path],
+            env={**os.environ, "PATH": f"{ssh.parent}:{os.environ['PATH']}"},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        started.append(process)
+        lines = []
+        for line in process.stdout:
+            lines.append(line)
+            if until in line:
+                return process
+        pytest.fail("".join(lines))
+
+    yield start
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+def faulted_port(wd):
+    return next(p for p in wd.switch(2).get_poe() if p.port == 46)
+
+
+def wait_until_off(wd):
+    while faulted_port(wd).admin_enabled:
+        pass
+
+
+def test_sigterm_between_two_sweeps_ends_the_service(program):
+    service = program("sweep: ")
+    service.send_signal(signal.SIGTERM)
+    assert service.wait(20) == 0
+
+
+def test_sigterm_with_a_port_off_ends_the_service_with_the_port_on(config_path, program):
+    """The virtual switch's port 46 starts with a PoE fault, so the first sweep
+    switches it off and on."""
+    wd = watchdog(config_path, all_ok())
+    service = program("clearing its PoE fault")
+    wait_until_off(wd)
+    service.send_signal(signal.SIGTERM)
+    assert service.wait(30) == 0
+    assert faulted_port(wd).admin_enabled
+
+
+def test_a_service_killed_with_a_port_off_switches_it_on_when_it_starts_again(config_path, program):
+    wd = watchdog(config_path, all_ok())
+    service = program("clearing its PoE fault")
+    wait_until_off(wd)
+    service.kill()
+    service.wait()
+    assert not faulted_port(wd).admin_enabled
+    program("was left off by this service; switched it on")
+    assert faulted_port(wd).admin_enabled
