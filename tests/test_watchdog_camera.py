@@ -7,7 +7,7 @@ import logging
 import pytest
 
 from fleet_watchdog.config import WatchdogConfig
-from fleet_watchdog.policy import BoardState, Camera, Observation, Reason, decide
+from fleet_watchdog.policy import BoardState, Camera, Decision, Observation, Reason, decide
 from fleet_watchdog.service import Watchdog
 from fleet_watchdog.switches import make_board
 
@@ -31,6 +31,10 @@ def dead(board, internal=False):
 def one_dark(camera=Camera.NO_VIDEO, uptime_s=36000.0):
     """The first board in the given state, every other camera working."""
     return [seen(BOARDS[0], camera, uptime_s), *[seen(b) for b in BOARDS[1:]]]
+
+
+def ours(**kw):
+    return {b: BoardState(answered=True, **kw) for b in BOARDS}
 
 
 def sweeps(observations, states, count, cfg=CFG, start=0):
@@ -118,14 +122,15 @@ def test_a_camera_that_is_not_found_does_not_give_them_back():
     assert st[BOARDS[0]].camera_cycles == 2
 
 
-def test_only_a_restart_for_the_camera_uses_one_up(monkeypatch):
+def test_each_reason_uses_up_its_own_power_cycles(monkeypatch, tmp_path):
     monkeypatch.setattr("fleet_watchdog.service.cycle_port", lambda *a, **k: None)
-    wd = watchdog({})
+    wd = watchdog({}, state_dir=str(tmp_path))
     monkeypatch.setattr(wd, "switch", lambda index: None)
-    wd.cycle(BOARDS[0], Reason.UNREACHABLE)
-    assert wd.states[BOARDS[0]].camera_cycles == 0
-    wd.cycle(BOARDS[0], Reason.CAMERA)
-    assert wd.states[BOARDS[0]].camera_cycles == 1
+    state = wd.states.setdefault(BOARDS[0], BoardState())
+    wd.run_cycles(Decision(cycles=((BOARDS[0], Reason.UNREACHABLE),)))
+    assert (state.unanswered_cycles, state.camera_cycles) == (1, 0)
+    wd.run_cycles(Decision(cycles=((BOARDS[0], Reason.CAMERA),)))
+    assert (state.unanswered_cycles, state.camera_cycles) == (1, 1)
 
 
 # -- the breaker for cameras ------------------------------------------------
@@ -158,7 +163,7 @@ def test_the_camera_breaker_does_not_stop_the_rest_of_the_service():
     """The stream server being down is no reason to leave dead boards dead, or
     to exit: no restart of this service can repair it."""
     obs = [*most_dark(4, 4)[:9], dead(BOARDS[9])]
-    d = sweeps(obs, {}, 2)
+    d = sweeps(obs, ours(), 2)
     assert d.camera_breaker is True
     assert d.cycles == ((BOARDS[9], Reason.UNREACHABLE),)
     assert d.unhealthy is None
@@ -182,11 +187,30 @@ def test_boards_that_have_just_booted_do_not_trip_the_camera_breaker():
 
 
 def test_the_breaker_for_boards_also_holds_restarts_for_cameras():
-    st = {b: BoardState(camera_failures=9) for b in BOARDS}
+    st = ours(camera_failures=9)
     obs = [seen(BOARDS[0], Camera.NO_VIDEO), *[seen(b) for b in BOARDS[1:4]], *[dead(b) for b in BOARDS[4:]]]
     d = sweeps(obs, st, 1)
     assert d.breaker_tripped is True
     assert d.cycles == ()
+
+
+def test_a_camera_that_was_given_up_is_no_evidence_against_the_stream_server():
+    """Two cameras, one known to be dead. When the other goes dark as well it
+    is judged alone, and restarted."""
+    st = {BOARDS[0]: BoardState(camera_cycles=2)}
+    d = sweeps(most_dark(2, 2), st, 4)
+    assert d.camera_breaker is False
+    assert (d.cameras, d.dark) == (1, (BOARDS[1],))
+    assert d.cycles == ((BOARDS[1], Reason.CAMERA),)
+
+
+def test_a_camera_that_was_given_up_does_not_hide_an_outage_either():
+    """It is not a camera that works: counted as one board of three it would
+    make two dark ones look like a minority that is not all."""
+    st = {BOARDS[0]: BoardState(camera_cycles=2)}
+    d = sweeps(most_dark(3, 3), st, 1)
+    assert d.camera_breaker is True
+    assert (d.cameras, len(d.dark)) == (2, 2)
 
 
 # -- a state that could not be read -----------------------------------------
@@ -195,7 +219,7 @@ def test_the_breaker_for_boards_also_holds_restarts_for_cameras():
 def test_probe_errors_of_our_own_do_not_count_towards_a_restart():
     """They say nothing about the board. Counted, one lost ssh login after a
     run of them would restart a board that had failed once."""
-    st = {}
+    st = ours()
     rest = [seen(b) for b in BOARDS[1:]]
     sweeps([dead(BOARDS[0], internal=True), *rest], st, 5)
     assert sweeps([dead(BOARDS[0]), *rest], st, 1, start=5).cycles == ()

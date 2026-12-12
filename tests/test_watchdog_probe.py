@@ -198,8 +198,9 @@ def test_a_dead_camera_says_what_the_unit_said():
     shown(active="on-holiday"),
 ])
 def test_a_camera_state_that_cannot_be_read_is_never_a_dead_camera(show):
-    with pytest.raises(CameraUnreadable):
+    with pytest.raises(CameraUnreadable) as exc:
         parse_output(BOARD, "500.0 900.0\n" + show)
+    assert exc.value.uptime_s == 500.0
 
 
 def test_a_failing_systemctl_is_our_probe_error_not_a_dead_board(tmp_path, monkeypatch):
@@ -215,6 +216,7 @@ def test_a_failing_systemctl_is_our_probe_error_not_a_dead_board(tmp_path, monke
     [o] = probe_all(SshProbe(cfg()), [BOARD], concurrency=1)
     assert o.internal is True
     assert "Failed to connect to system scope bus" in o.error
+    assert o.login_worked is True
 
 
 def test_a_hanging_systemctl_is_our_probe_error_not_a_dead_board(tmp_path, monkeypatch):

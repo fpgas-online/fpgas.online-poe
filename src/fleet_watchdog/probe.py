@@ -44,6 +44,10 @@ class CameraUnreadable(Exception):
     """The board answered, but not with a state of its camera unit that this
     code can read. probe_all makes it an internal error: ours, not the board's."""
 
+    def __init__(self, message: str, uptime_s: float | None = None) -> None:
+        super().__init__(message)
+        self.uptime_s = uptime_s
+
 
 class SshProbe:
     def __init__(self, cfg: WatchdogConfig) -> None:
@@ -106,8 +110,14 @@ def parse_output(board: Board, stdout: str, problem: str | None = None) -> Obser
     except ValueError:
         return _failed(board, problem or f"could not read uptime from {lines[0]!r}")
     if problem:
-        raise CameraUnreadable(f"the board answered, but {CAMERA_UNIT} was not read: {problem}")
-    camera, detail = read_camera(lines[1:])
+        raise CameraUnreadable(
+            f"the board answered, but {CAMERA_UNIT} was not read: {problem}", uptime_s
+        )
+    try:
+        camera, detail = read_camera(lines[1:])
+    except CameraUnreadable as exc:
+        exc.uptime_s = uptime_s
+        raise
     return Observation(
         board=board, ok=True, uptime_s=uptime_s, error=None,
         camera=camera, camera_detail=detail,
@@ -140,9 +150,11 @@ def read_camera(lines: list[str]) -> tuple[Camera, str]:
     return Camera.NO_VIDEO, detail
 
 
-def _failed(board: Board, error: str, internal: bool = False) -> Observation:
+def _failed(
+    board: Board, error: str, internal: bool = False, uptime_s: float | None = None
+) -> Observation:
     return Observation(
-        board=board, ok=False, uptime_s=None, error=error,
+        board=board, ok=False, uptime_s=uptime_s, error=error,
         internal=internal,
     )
 
@@ -169,7 +181,10 @@ def probe_all(
             # traceback -- the whole point is that this is OUR fault -- and
             # mark it internal so policy.decide refuses to cycle on it.
             log.exception("%s probe raised internally", board)
-            return _failed(board, f"probe raised: {exc!r}", internal=True)
+            return _failed(
+                board, f"probe raised: {exc!r}", internal=True,
+                uptime_s=getattr(exc, "uptime_s", None),
+            )
 
     with ThreadPoolExecutor(max(1, min(concurrency, len(boards)))) as pool:
         return list(pool.map(guarded, boards))

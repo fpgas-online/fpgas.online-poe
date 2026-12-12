@@ -41,6 +41,11 @@ class Observation:
     # this process is not a reason to reboot somebody's hardware.
     internal: bool = False
 
+    @property
+    def login_worked(self) -> bool:
+        """It sent its uptime, whatever became of the rest of the command."""
+        return self.uptime_s is not None
+
 
 @dataclass
 class BoardState:
@@ -69,8 +74,14 @@ class Reason(str, enum.Enum):
 class Decision:
     cycles: tuple[tuple[Board, Reason], ...] = ()
     breaker_tripped: bool = False
+    # Powered ports that were looked at; of them, those our login has ever
+    # worked on; and of those, the ones that do not answer now.
     occupied: int = 0
+    ours: int = 0
     failed: int = 0
+    # The other powered ports, and what is known about each. Never restarted,
+    # in no breaker, reported every sweep.
+    strangers: tuple[tuple[Board, str], ...] = ()
     internal_errors: int = 0
     # How many boards have a camera and are judged on it, and which of them
     # send no video.
@@ -202,8 +213,12 @@ def _judge_cameras(
     states: MutableMapping[Board, BoardState],
     cfg: WatchdogConfig,
     now: float,
-) -> tuple[list[Board], int, bool]:
-    """(boards with a camera and no video, boards with a camera, breaker).
+) -> tuple[list[Board], list[Board], int, bool]:
+    """(boards with a camera and no video, those given up, boards with a camera, breaker).
+
+    A board that has used up its power cycles is in neither number: nothing is
+    left to decide about it, and a camera known to be dead is no evidence
+    against the stream server.
 
     Updates each board's camera_failures, and gives camera_cycles back to a
     board that sends video. A board that has just started is left out of both
@@ -211,6 +226,7 @@ def _judge_cameras(
     no longer counts.
     """
     dark: list[Board] = []
+    given_up: list[Board] = []
     working = 0
     for obs in observations:
         if not obs.ok:
@@ -225,8 +241,10 @@ def _judge_cameras(
             obs.uptime_s is not None and obs.uptime_s < cfg.boot_grace
         ):
             state.camera_failures = 0
-        else:
+        elif state.camera_cycles < cfg.max_camera_cycles:
             dark.append(obs.board)
+        else:
+            given_up.append(obs.board)
 
     cameras = working + len(dark)
     # All of them at once is the stream server, however few they are; except
@@ -237,7 +255,7 @@ def _judge_cameras(
         # again, or the first sweep after the stream server's return would
         # restart every board whose camera is not back yet.
         states[board].camera_failures = 0 if breaker else states[board].camera_failures + 1
-    return dark, cameras, breaker
+    return dark, given_up, cameras, breaker
 
 
 def _mostly_failing(failed: int, total: int, cfg: WatchdogConfig) -> bool:
@@ -253,43 +271,42 @@ def decide(
 ) -> Decision:
     """Fold one sweep's observations into per-board state and an action list.
 
-    Updates each board's failure counts in place. Never touches last_cycle or
-    adds to camera_cycles: only a cycle that actually ran may, and this
-    function does not run cycles.
+    Updates each board's failure counts in place, and whether it is ours. Never
+    touches last_cycle or adds to a count of cycles: only a cycle that is made
+    may, and this function makes none.
     """
     observations = list(observations)
     for obs in observations:
         state = states.setdefault(obs.board, BoardState())
-        if obs.ok:
+        if obs.login_worked:
+            state.answered = True
+            state.unanswered_cycles = 0
             state.consecutive_failures = 0
         elif not obs.internal:
             # An internal error says nothing about the board, so it leaves the
             # count as it was.
             state.consecutive_failures += 1
 
-    failed = [o for o in observations if not o.ok]
-    dark, cameras, camera_breaker = _judge_cameras(observations, states, cfg, now)
-    to_cycle_for_camera: list[Board] = []
-    attention: list[tuple[Board, str]] = []
-    for board in dark:
-        state = states[board]
-        if state.camera_failures < cfg.camera_fail_threshold:
-            continue
-        if state.camera_cycles >= cfg.max_camera_cycles:
-            attention.append((
-                board,
-                f"camera sends no video, {state.camera_failures} sweeps in a row, "
-                f"after {state.camera_cycles} power cycles for it; not cycling "
-                f"again, needs on-site attention",
-            ))
-        else:
-            to_cycle_for_camera.append(board)
+    # Only a port our login has worked on holds a board of ours. Anything may be
+    # plugged into the others, and a power cycle is not ours to give it.
+    ours = [o for o in observations if states[o.board].answered]
+    strangers = tuple(
+        (o.board, _stranger(states[o.board], o)) for o in observations if not states[o.board].answered
+    )
+    failed = [o for o in ours if not o.ok]
+    dark, given_up, cameras, camera_breaker = _judge_cameras(observations, states, cfg, now)
+    attention = [
+        (board, f"camera sends no video, after {states[board].camera_cycles} power cycles "
+                f"for it; not cycling again, needs on-site attention")
+        for board in given_up
+    ]
     counts = {
         "cameras": cameras,
         "dark": tuple(dark),
         "camera_breaker": camera_breaker,
-        "attention": tuple(attention),
+        "strangers": strangers,
         "occupied": len(observations),
+        "ours": len(ours),
         "failed": len(failed),
         "internal_errors": sum(1 for o in observations if o.internal),
     }
@@ -299,20 +316,31 @@ def decide(
     # unpopulated site all produce occupied=0, and only the last is benign --
     # and that one does not happen at a site that exists to host boards.
     if not observations:
-        return Decision(unhealthy="no occupied ports found on any switch", **counts)
+        return Decision(unhealthy="no occupied ports found on any switch", attention=tuple(attention), **counts)
+
+    # Nor is there anything to watch when no board is ours: a key that no
+    # board accepts, or a service that has given up on all of them.
+    if not ours:
+        return Decision(
+            unhealthy=f"none of the {len(observations)} powered ports holds a board that "
+                      f"answers our login, or has answered it",
+            attention=tuple(attention),
+            **counts,
+        )
 
     # The watchdog is far likelier to be broken than most of the fleet is. A
     # wrong key, a wrong user, a routing fault or a changed NFS root host key
     # all look exactly like a dead fleet from here.
-    if _mostly_failing(len(failed), len(observations), cfg):
+    if _mostly_failing(len(failed), len(ours), cfg):
         return Decision(
             breaker_tripped=True,
-            unhealthy=f"circuit breaker: {len(failed)} of {len(observations)} boards failed",
+            unhealthy=f"circuit breaker: {len(failed)} of {len(ours)} boards failed",
+            attention=tuple(attention),
             **counts,
         )
 
     if first_sweep:
-        return Decision(**counts)
+        return Decision(attention=tuple(attention), **counts)
 
     cycles: list[tuple[Board, Reason]] = []
 
@@ -328,7 +356,26 @@ def decide(
         # mid-boot every sweep and never come up.
         if _in_boot_grace(state, cfg, now):
             continue
+        if state.unanswered_cycles >= cfg.max_recovery_attempts:
+            state.answered = False
+            attention.append((
+                obs.board,
+                f"does not answer, after {state.unanswered_cycles} power cycles for it; "
+                f"giving it up until our login works on it again. Needs on-site attention",
+            ))
+            continue
         cycles.append((obs.board, Reason.UNREACHABLE))
 
-    cycles.extend((board, Reason.CAMERA) for board in to_cycle_for_camera)
-    return Decision(cycles=tuple(cycles), **counts)
+    cycles.extend(
+        (board, Reason.CAMERA) for board in dark
+        if states[board].camera_failures >= cfg.camera_fail_threshold
+    )
+    return Decision(cycles=tuple(cycles), attention=tuple(attention), **counts)
+
+
+def _stranger(state: BoardState, obs: Observation) -> str:
+    what = (
+        f"given up after {state.unanswered_cycles} power cycles without an answer"
+        if state.unanswered_cycles else "our login has never worked on this port"
+    )
+    return f"{what}, so it is not restarted: {obs.error}"

@@ -7,10 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from netgear_switch.virtual.server import VirtualSwitch
 
+from fleet_watchdog import memory
 from fleet_watchdog.cli import main
 from fleet_watchdog.config import load_config
-from fleet_watchdog.policy import Camera, Decision, Observation, Reason
+from fleet_watchdog.policy import BoardState, Camera, Decision, Observation, Reason
 from fleet_watchdog.service import Watchdog
+from fleet_watchdog.switches import make_board
 
 DELIVERING = {44, 48}
 
@@ -42,7 +44,7 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
-        state_dir: /sd
+        state_dir: {tmp_path}
         poe_off_seconds: 30
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
@@ -64,7 +66,10 @@ def all_dead(board_ports=None):
 
 
 def watchdog(config_path, probe):
-    return Watchdog(load_config(config_path), probe=probe, sleep=lambda s: None)
+    """A service whose login has worked before on both powered ports."""
+    wd = Watchdog(load_config(config_path), probe=probe, sleep=lambda s: None)
+    wd.states = {make_board(2, p, "10.21"): BoardState(answered=True) for p in DELIVERING}
+    return wd
 
 
 def delivering_boards(wd):
@@ -294,7 +299,7 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
-        state_dir: /sd
+        state_dir: {tmp_path}
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_9", "public")
     wd = Watchdog(load_config(str(watchdog_yml)), probe=all_ok(), sleep=lambda s: None)
@@ -304,9 +309,10 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
     assert any("switch 9" in r.message for r in caplog.records)
 
 
-def test_a_single_dry_run_names_a_board_that_does_not_answer(config_path, monkeypatch, caplog):
-    """One sweep proposes no cycle, because every rule needs more than one in a
-    row. What an operator reads from it is which boards do not work.
+def test_the_first_look_names_a_board_that_does_not_answer(config_path, tmp_path, monkeypatch, caplog):
+    """Before the service has ever run: no memory, and no directory for one.
+    One sweep proposes no cycle; what an operator reads from it is which
+    boards do not work.
 
     caplog, not capsys: main() calls logging.basicConfig(stream=sys.stdout),
     which does nothing after the first call in this test session.
@@ -314,13 +320,19 @@ def test_a_single_dry_run_names_a_board_that_does_not_answer(config_path, monkey
     monkeypatch.setattr(
         "fleet_watchdog.probe.SshProbe.__call__",
         lambda self, board: Observation(
-            board=board, ok=board.port != 44, uptime_s=None, error="timed out"
+            board=board, ok=board.port != 44, uptime_s=60.0 if board.port != 44 else None,
+            error="timed out",
         ),
     )
+    config = tmp_path / "first-look.yml"
+    absent = tmp_path / "absent"
+    with open(config_path) as f:
+        config.write_text(f.read().replace(f"state_dir: {tmp_path}", f"state_dir: {absent}"))
     with caplog.at_level(logging.INFO):
-        rc = main(["--config", config_path, "--once", "--dry-run"])
+        rc = main(["--config", str(config), "--once", "--dry-run"])
     assert rc == 0
-    assert any("pi-sw2-p44" in r.message and "1 consecutive, cycles at 2" in r.message for r in caplog.records)
+    assert not absent.exists()
+    assert any("pi-sw2-p44" in r.message and "login has never worked" in r.message for r in caplog.records)
     assert any("cycling=0" in r.message for r in caplog.records)
 
 
@@ -335,3 +347,15 @@ def test_the_cli_runs_one_sweep_and_exits_zero(config_path, capsys):
 def test_the_cli_rejects_a_missing_config(tmp_path):
     with pytest.raises(SystemExit):
         main(["--config", str(tmp_path / "nope.yml"), "--once"])
+
+
+def test_the_cli_refuses_a_memory_it_cannot_read(config_path, tmp_path):
+    (tmp_path / memory.FILE_NAME).write_text("{")
+    with pytest.raises(SystemExit, match="ports.json is not what this service writes"):
+        main(["--config", config_path, "--once", "--dry-run"])
+
+
+def test_the_cli_refuses_to_learn_from_the_stand_in_probe(config_path):
+    """It calls every powered port reachable, so every one would become ours."""
+    with pytest.raises(SystemExit, match="needs --dry-run"):
+        main(["--config", config_path, "--once", "--probe-command", "true"])

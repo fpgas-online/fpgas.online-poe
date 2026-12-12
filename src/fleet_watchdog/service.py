@@ -1,10 +1,10 @@
 """The sweep loop: scan, recover, probe, decide, act, log.
 
-Reporting is the journal and nothing else, by design, so all state lives in
-this object's memory. Nothing here needs to survive a restart: a port left in a
-bad state is found again by the next scan, a board that does not work is still
-not working, and the first sweep after any start only observes -- so a restart
-of this service costs a few sweeps of latency.
+Reporting is the journal and nothing else, by design. What has to survive a
+restart is in one small file (memory.py): which ports hold a board of ours, and
+how many power cycles each has used up. The rest is found again: a port left in
+a bad state by the next scan, a board that does not work by the next sweeps. The
+first sweep after any start only observes.
 
 That matters because this process is meant to exit when the world stops making
 sense, rather than logging into the void forever. systemd restarts it; if the
@@ -26,6 +26,7 @@ from netgear_switch.snmp_write import PoeCycleTimeouts
 
 from switch_setup.cli import load_specs
 
+from . import memory
 from .config import WatchdogConfig
 from .cycle import cycle_port
 from .policy import (
@@ -67,7 +68,8 @@ class Watchdog:
         self.probe = probe or SshProbe(cfg)
         self.sleep = sleep
         self.clock = clock
-        self.states: dict[Board, BoardState] = {}
+        self.states: dict[Board, BoardState] = memory.load(cfg.state_dir, cfg.pib_network)
+        self._remembered: str | None = None
         self.first_sweep = True
         self._switches: dict[int, object] = {}
         # Polling deadlines for clear_poe_fault. The library's defaults are
@@ -199,7 +201,21 @@ class Watchdog:
 
     # -- one sweep --------------------------------------------------------
 
+    def remember(self) -> None:
+        """Write the memory if it changed. A failure ends the sweep: without
+        its memory this service could restart a board without limit."""
+        text = memory.render(self.states)
+        if text != self._remembered:
+            memory.save(self.cfg.state_dir, text)
+            self._remembered = text
+
     def sweep(self, dry_run: bool = False) -> Decision:
+        """Look at every port, decide, and act. A dry run writes nothing,
+        neither to a switch nor to the memory."""
+        if not dry_run:
+            # The first time this always writes, so a directory that cannot be
+            # written stops the service before it has done anything.
+            self.remember()
         snapshots, switch_errors = self.scan()
         self.recover(snapshots, dry_run=dry_run)
 
@@ -218,6 +234,7 @@ class Watchdog:
 
         self.log_sweep(decision, observations, snapshots)
         if not dry_run:
+            self.remember()
             self.run_cycles(decision)
         return decision
 
@@ -235,6 +252,7 @@ class Watchdog:
         per-board prefix is that `journalctl | grep pi-sw2-p20` tells that
         board's story without the service being restarted in verbose mode.
         """
+        strangers = {board for board, _ in decision.strangers}
         for obs in observations:
             if obs.ok:
                 log.debug(
@@ -243,13 +261,15 @@ class Watchdog:
                     f"{obs.uptime_s / 3600:.1f}h" if obs.uptime_s is not None else "-",
                     obs.camera.value if obs.camera else "-",
                 )
-                if obs.camera is Camera.NO_VIDEO and not decision.camera_breaker:
+                if obs.camera is Camera.NO_VIDEO:
                     self.log_dark_camera(obs, decision)
             elif obs.internal:
                 # probe_all already logged this one with its traceback; saying
                 # it twice at two severities just buries the traceback.
                 continue
-            elif not decision.breaker_tripped:
+            elif obs.board in strangers or decision.breaker_tripped:
+                continue  # said below
+            else:
                 state = self.states.get(obs.board, BoardState())
                 log.warning(
                     "%s probe failed (%d consecutive, cycles at %d): %s",
@@ -260,13 +280,15 @@ class Watchdog:
         faulted = [s.board for s in snapshots if s.faulted]
         off = [s.board for s in snapshots if s.powered_off]
         log.info(
-            "sweep: ports=%d occupied=%d ok=%d failed=%d internal=%d "
+            "sweep: ports=%d occupied=%d ours=%d ok=%d failed=%d strangers=%d internal=%d "
             "cameras=%d no_video=%d "
             "faulted=%d off=%d cycling=%d%s",
             len(snapshots),
             decision.occupied,
-            decision.occupied - decision.failed,
+            decision.ours,
+            decision.ours - decision.failed,
             decision.failed,
+            len(decision.strangers),
             decision.internal_errors,
             decision.cameras,
             len(decision.dark),
@@ -280,13 +302,13 @@ class Watchdog:
                 "circuit breaker: %d of %d boards failed; cycling nothing. "
                 "Suspect the watchdog, not the fleet: key, user, routing, switch "
                 "or the NFS root host key.",
-                decision.failed, decision.occupied,
+                decision.failed, decision.ours,
             )
             # One line rather than one per board: under a breaker every board
             # is failing, and 35 warnings a sweep buries the breaker itself.
             log.error(
                 "circuit breaker: failing boards: %s",
-                _summarise([o.board for o in observations if not o.ok]),
+                _summarise([o.board for o in observations if not o.ok and o.board not in strangers]),
             )
 
         if decision.camera_breaker:
@@ -298,9 +320,15 @@ class Watchdog:
             )
         for board, why in decision.attention:
             log.error("%s %s", board, why)
+        if decision.strangers:
+            log.warning("%d powered port(s) without a board of ours:", len(decision.strangers))
+        for board, why in decision.strangers:
+            log.warning("%s %s", board, why)
 
     def log_dark_camera(self, obs: Observation, decision: Decision) -> None:
         failures = self.states.get(obs.board, BoardState()).camera_failures
+        if decision.camera_breaker or obs.board in {board for board, _ in decision.attention}:
+            return  # said by the breaker's line, or by the line that gives it up
         if obs.board in decision.dark:
             log.warning(
                 "%s camera sends no video (%d consecutive, cycles at %d): %s",
@@ -315,15 +343,21 @@ class Watchdog:
     def run_cycles(self, decision: Decision) -> None:
         if not decision.cycles:
             return
+        # Counted and written down before any of them is made, whether or not it
+        # then works: a service that dies in the middle has used it up.
+        for board, reason in decision.cycles:
+            state = self.states.setdefault(board, BoardState())
+            if reason is Reason.CAMERA:
+                state.camera_cycles += 1
+            else:
+                state.unanswered_cycles += 1
+        self.remember()
         workers = max(1, min(self.cfg.cycle_concurrency, len(decision.cycles)))
         with ThreadPoolExecutor(workers) as pool:
             list(pool.map(lambda item: self.cycle(*item), decision.cycles))
 
     def cycle(self, board: Board, reason: Reason) -> None:
         log.warning("%s cycling PoE: %s", board, reason.value)
-        if reason is Reason.CAMERA:
-            # Counted whether or not the cycle works, as recover_one does.
-            self.states.setdefault(board, BoardState()).camera_cycles += 1
         # Recorded BEFORE the write: if this process dies between the off and
         # the on, the next sweep must know the port was left off by us rather
         # than by a person at the board page.
@@ -379,10 +413,10 @@ class Watchdog:
         signal.signal(signal.SIGINT, self._request_shutdown)
         log.info(
             "fleet watchdog starting: interval=%.0fs threshold=%d "
-            "camera-threshold=%d camera-cycles=%d off=%.0fs "
+            "cycles=%d camera-threshold=%d camera-cycles=%d off=%.0fs "
             "exit-after=%d unhealthy sweeps; "
             "the first sweep only observes",
-            self.cfg.interval, self.cfg.fail_threshold,
+            self.cfg.interval, self.cfg.fail_threshold, self.cfg.max_recovery_attempts,
             self.cfg.camera_fail_threshold, self.cfg.max_camera_cycles,
             self.cfg.poe_off_seconds,
             self.cfg.unhealthy_exit_after,

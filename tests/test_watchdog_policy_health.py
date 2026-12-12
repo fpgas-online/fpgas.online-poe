@@ -32,7 +32,7 @@ def dead(board, error="timed out"):
 
 
 def states(bs):
-    return {b: BoardState() for b in bs}
+    return {b: BoardState(answered=True) for b in bs}
 
 
 def test_one_failure_does_not_cycle():

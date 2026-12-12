@@ -31,9 +31,13 @@ def cfg(**kw):
     return WatchdogConfig(**base)
 
 
+def ours(*ports, **kw):
+    return {make_board(2, p, "10.21"): BoardState(answered=True, **kw) for p in ports}
+
+
 def obs(port, ok=True, uptime_s=3600.0, error=None, internal=False):
     return Observation(
-        board=make_board(2, port, "10.21"), ok=ok, uptime_s=uptime_s,
+        board=make_board(2, port, "10.21"), ok=ok, uptime_s=uptime_s if ok else None,
         error=error, internal=internal,
     )
 
@@ -52,7 +56,7 @@ def test_an_empty_sweep_is_unhealthy():
 
 def test_a_tripped_breaker_is_unhealthy():
     observations = [obs(p, ok=False, error="timed out") for p in range(1, 6)]
-    d = decide(observations, {}, cfg(), now=0.0, first_sweep=False)
+    d = decide(observations, ours(*range(1, 6)), cfg(), now=0.0, first_sweep=False)
     assert d.breaker_tripped
     assert d.unhealthy is not None
     assert "5 of 5" in d.unhealthy
@@ -70,8 +74,7 @@ def test_an_internal_probe_error_never_cycles_a_board():
     """probe_all turns any exception into a board failure so one board cannot
     kill the sweep. Without this rule, a TypeError in our own code would cut
     mains power to real hardware two sweeps later."""
-    board = make_board(2, 44, "10.21")
-    states = {board: BoardState(consecutive_failures=5)}
+    states = ours(44, consecutive_failures=5)
     d = decide(
         [obs(44, ok=False, error="probe raised: TypeError()", internal=True)],
         states, cfg(fail_threshold=1), now=10_000.0, first_sweep=False,
@@ -86,14 +89,13 @@ def test_an_internal_probe_error_still_counts_toward_the_breaker():
         obs(p, ok=False, error="probe raised: TypeError()", internal=True)
         for p in range(1, 6)
     ]
-    d = decide(observations, {}, cfg(), now=0.0, first_sweep=False)
+    d = decide(observations, ours(*range(1, 6)), cfg(), now=0.0, first_sweep=False)
     assert d.breaker_tripped
     assert d.internal_errors == 5
 
 
 def test_a_genuine_failure_still_cycles():
-    board = make_board(2, 44, "10.21")
-    states = {board: BoardState(consecutive_failures=1)}
+    states = ours(44, consecutive_failures=1)
     d = decide(
         [obs(44, ok=False, error="timed out"), obs(48)],
         states, cfg(fail_threshold=2), now=10_000.0, first_sweep=False,

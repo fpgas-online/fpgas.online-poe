@@ -7,6 +7,7 @@ import logging
 import sys
 
 from .config import load_config
+from .memory import MemoryUnusable
 from .policy import Observation
 from .service import Watchdog
 
@@ -25,6 +26,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe-command", choices=["true"], default=None,
                     help="testing only: treat every board as reachable")
     args = ap.parse_args(argv)
+    if args.probe_command and not args.dry_run:
+        # It would write every powered port down as a board of ours.
+        raise SystemExit("--probe-command needs --dry-run")
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -38,9 +42,15 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"cannot read {args.config}: {exc}") from exc
 
     probe = _stub_probe if args.probe_command == "true" else None
-    wd = Watchdog(cfg, probe=probe)
+    try:
+        wd = Watchdog(cfg, probe=probe)
+    except MemoryUnusable as exc:
+        raise SystemExit(str(exc)) from exc
     if args.once:
-        decision = wd.sweep(dry_run=args.dry_run)
+        try:
+            decision = wd.sweep(dry_run=args.dry_run)
+        except MemoryUnusable as exc:
+            raise SystemExit(str(exc)) from exc
         # A single sweep exits non-zero for the same reasons the daemon would
         # restart itself. Without this, `--once` reports success having found
         # nothing -- which is exactly what a wrong community, an unreachable

@@ -187,7 +187,7 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
-        state_dir: /sd
+        state_dir: {tmp_path}
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
     return str(watchdog)
@@ -262,6 +262,7 @@ def test_a_board_whose_link_is_switched_off_is_neither_probed_nor_cycled(config_
     wd.probe = probe
     wd.cfg = dataclasses.replace(wd.cfg, fail_threshold=1, exclude={2: frozenset({FAULTED_PORT})})
     wd.first_sweep = False
+    wd.states = {make_board(2, p, "10.21"): BoardState(answered=True) for p in DELIVERING}
     wd.switch(2).set_port_enabled(44, False)
 
     d = wd.sweep(dry_run=True)
