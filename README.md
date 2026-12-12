@@ -195,12 +195,20 @@ board's uptime and the state of its `fpgas-cam.service`.
 
 | What it finds | What it does |
 |---------------|--------------|
-| The board does not answer | Restarts it after `fail_threshold` sweeps in a row |
+| A board of ours does not answer | Restarts it after `fail_threshold` sweeps in a row, at most `max_recovery_attempts` times, then gives it up and reports it every sweep |
+| A powered port on which our login has never worked, or that was given up | Reports it every sweep; never restarts it |
 | The board answers, has a camera and sends no video | Restarts it after `camera_fail_threshold` sweeps in a row, at most `max_camera_cycles` times, then reports it every sweep until video is back |
 | No camera, or no camera package | Nothing: healthy |
 | The board answers, but the state of its camera cannot be read | Reports an error of its own; never restarts for it |
 | The switch reports a PoE fault on the port | Clears it, at most `max_recovery_attempts` times, then reports it every sweep |
 | Somebody switched the port's power or link off | Leaves it off and says so every sweep |
+
+A port holds a board of ours once the ssh login has worked on it. Nothing else says so: there is no list of boards or
+ports to keep. A board that was given up is ours again as soon as the login works.
+
+The service remembers this, and the power cycles used up on each port, in `ports.json` in `state_dir`, so a restart of
+the service gives none back. A missing file is an empty memory. A file it cannot read, understand or write stops the
+service. After the first start, a board that is dead already is reported and not restarted: restart it by hand once.
 
 The camera's state is the unit's: `active` is a working camera, an end with status 78 is no camera, an absent unit is
 no camera package, anything else is no video. `active` means that the gateway gets video only with the unit of
@@ -221,6 +229,9 @@ fpgas-fleet-watchdog --config /etc/fpgas/watchdog.yml --once --dry-run --verbose
 fpgas-fleet-watchdog --config /etc/fpgas/watchdog.yml
 ```
 
+The dry run writes nothing, and needs no `state_dir` yet. Before the service has ever run, it names the boards that do
+not answer among the ports where the login has never worked. It proposes no restart: that takes several sweeps.
+
 A port counts as occupied when it is delivering PoE, whatever the MAC table
 says: a board hung hard enough to stop transmitting ages out of the MAC table,
 and that is exactly the board worth rescuing.
@@ -228,15 +239,19 @@ and that is exactly the board worth rescuing.
 Safety behaviour worth knowing before running it:
 
 - The first sweep after any start restarts no board.
-- If at least `breaker_min_failures` boards do not answer and they are more than
-  `breaker_fraction` of the occupied ports, it restarts nothing and logs an error.
+- If at least `breaker_min_failures` of our boards do not answer and they are more than
+  `breaker_fraction` of them, it restarts nothing and logs an error.
   Most of the fleet failing at once usually means the watchdog is broken, not
   the fleet.
-- The same limits hold for cameras, judged on the boards that have one, and so does every camera dark at once where
+- The same limits hold for cameras, judged on the boards that have one that was not given up, and so does every camera dark at once where
   there are two or more: that is the stream server. It then restarts no board for its camera, and goes on restarting
   boards that do not answer.
 - A board that started less than `boot_grace` seconds ago is not judged on its camera, and one that this service
   restarted is not restarted again in that time.
+- When the login works on no port at all, the sweep counts as failed; after `unhealthy_exit_after` of them in a row the
+  service exits, so that systemd shows it.
+- `exclude` (a switch's index to a list of its ports, empty by default) makes it ignore ports altogether. No site should
+  need it.
 - Trunk and uplink ports are passed to the switch as protected, so a write to
   one raises rather than cutting the link to another switch.
 
