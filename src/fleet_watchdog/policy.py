@@ -49,10 +49,15 @@ class BoardState:
     # Consecutive failed attempts to bring this port back into service, by
     # either route. Reset the moment the port is seen delivering again.
     recovery_attempts: int = 0
+    # Consecutive sweeps with a camera and no video.
+    camera_failures: int = 0
+    # Power cycles for the camera since it last sent video.
+    camera_cycles: int = 0
 
 
 class Reason(str, enum.Enum):
     UNREACHABLE = "unreachable"
+    CAMERA = "camera sends no video"
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,16 @@ class Decision:
     occupied: int = 0
     failed: int = 0
     internal_errors: int = 0
+    # How many boards have a camera and are judged on it, and which of them
+    # send no video.
+    cameras: int = 0
+    dark: tuple[Board, ...] = ()
+    # So many cameras are dark that the stream server is the likely cause. Not
+    # `unhealthy`: dead boards are still restarted, and a restart of this
+    # service repairs no stream server.
+    camera_breaker: bool = False
+    # Boards this service has given up on, and why. Reported every sweep.
+    attention: tuple[tuple[Board, str], ...] = ()
     # Why this sweep counts as unhealthy, or None. The service exits after
     # cfg.unhealthy_exit_after consecutive unhealthy sweeps so that systemd
     # restarts it and, if the condition persists, gives up and marks the unit
@@ -170,6 +185,53 @@ def ports_to_recover(
     return recover, attention, left_alone
 
 
+def _judge_cameras(
+    observations: Iterable[Observation],
+    states: MutableMapping[Board, BoardState],
+    cfg: WatchdogConfig,
+    now: float,
+) -> tuple[list[Board], int, bool]:
+    """(boards with a camera and no video, boards with a camera, breaker).
+
+    Updates each board's camera_failures, and gives camera_cycles back to a
+    board that sends video. A board that has just started is left out of both
+    numbers: its camera is still starting, and what it did before the restart
+    no longer counts.
+    """
+    dark: list[Board] = []
+    working = 0
+    for obs in observations:
+        if not obs.ok:
+            continue
+        state = states[obs.board]
+        if obs.camera is not Camera.NO_VIDEO:
+            state.camera_failures = 0
+            if obs.camera is Camera.WORKING:
+                state.camera_cycles = 0
+                working += 1
+        elif _in_boot_grace(state, cfg, now) or (
+            obs.uptime_s is not None and obs.uptime_s < cfg.boot_grace
+        ):
+            state.camera_failures = 0
+        else:
+            dark.append(obs.board)
+
+    cameras = working + len(dark)
+    # All of them at once is the stream server, however few they are; except
+    # one alone, which cannot be told from a camera that is dead.
+    breaker = (len(dark) == cameras and cameras > 1) or _mostly_failing(len(dark), cameras, cfg)
+    for board in dark:
+        # Under the breaker the failure is not the board's. Start its count
+        # again, or the first sweep after the stream server's return would
+        # restart every board whose camera is not back yet.
+        states[board].camera_failures = 0 if breaker else states[board].camera_failures + 1
+    return dark, cameras, breaker
+
+
+def _mostly_failing(failed: int, total: int, cfg: WatchdogConfig) -> bool:
+    return failed >= cfg.breaker_min_failures and failed > cfg.breaker_fraction * total
+
+
 def decide(
     observations: Iterable[Observation],
     states: MutableMapping[Board, BoardState],
@@ -179,17 +241,42 @@ def decide(
 ) -> Decision:
     """Fold one sweep's observations into per-board state and an action list.
 
-    Updates each board's consecutive_failures in place. Never touches
-    last_cycle: only a cycle that actually ran may start a boot grace, and this
+    Updates each board's failure counts in place. Never touches last_cycle or
+    adds to camera_cycles: only a cycle that actually ran may, and this
     function does not run cycles.
     """
     observations = list(observations)
     for obs in observations:
         state = states.setdefault(obs.board, BoardState())
-        state.consecutive_failures = 0 if obs.ok else state.consecutive_failures + 1
+        if obs.ok:
+            state.consecutive_failures = 0
+        elif not obs.internal:
+            # An internal error says nothing about the board, so it leaves the
+            # count as it was.
+            state.consecutive_failures += 1
 
     failed = [o for o in observations if not o.ok]
+    dark, cameras, camera_breaker = _judge_cameras(observations, states, cfg, now)
+    to_cycle_for_camera: list[Board] = []
+    attention: list[tuple[Board, str]] = []
+    for board in dark:
+        state = states[board]
+        if state.camera_failures < cfg.camera_fail_threshold:
+            continue
+        if state.camera_cycles >= cfg.max_camera_cycles:
+            attention.append((
+                board,
+                f"camera sends no video, {state.camera_failures} sweeps in a row, "
+                f"after {state.camera_cycles} power cycles for it; not cycling "
+                f"again, needs on-site attention",
+            ))
+        else:
+            to_cycle_for_camera.append(board)
     counts = {
+        "cameras": cameras,
+        "dark": tuple(dark),
+        "camera_breaker": camera_breaker,
+        "attention": tuple(attention),
         "occupied": len(observations),
         "failed": len(failed),
         "internal_errors": sum(1 for o in observations if o.internal),
@@ -205,9 +292,7 @@ def decide(
     # The watchdog is far likelier to be broken than most of the fleet is. A
     # wrong key, a wrong user, a routing fault or a changed NFS root host key
     # all look exactly like a dead fleet from here.
-    if len(failed) >= cfg.breaker_min_failures and len(failed) > cfg.breaker_fraction * len(
-        observations
-    ):
+    if _mostly_failing(len(failed), len(observations), cfg):
         return Decision(
             breaker_tripped=True,
             unhealthy=f"circuit breaker: {len(failed)} of {len(observations)} boards failed",
@@ -233,4 +318,5 @@ def decide(
             continue
         cycles.append((obs.board, Reason.UNREACHABLE))
 
+    cycles.extend((board, Reason.CAMERA) for board in to_cycle_for_camera)
     return Decision(cycles=tuple(cycles), **counts)

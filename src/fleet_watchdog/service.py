@@ -30,6 +30,7 @@ from .config import WatchdogConfig
 from .cycle import cycle_port
 from .policy import (
     BoardState,
+    Camera,
     Decision,
     Observation,
     Reason,
@@ -237,10 +238,13 @@ class Watchdog:
         for obs in observations:
             if obs.ok:
                 log.debug(
-                    "%s ok uptime=%s",
+                    "%s ok uptime=%s camera=%s",
                     obs.board,
                     f"{obs.uptime_s / 3600:.1f}h" if obs.uptime_s is not None else "-",
+                    obs.camera.value if obs.camera else "-",
                 )
+                if obs.camera is Camera.NO_VIDEO and not decision.camera_breaker:
+                    self.log_dark_camera(obs, decision)
             elif obs.internal:
                 # probe_all already logged this one with its traceback; saying
                 # it twice at two severities just buries the traceback.
@@ -257,12 +261,15 @@ class Watchdog:
         off = [s.board for s in snapshots if s.powered_off]
         log.info(
             "sweep: ports=%d occupied=%d ok=%d failed=%d internal=%d "
+            "cameras=%d no_video=%d "
             "faulted=%d off=%d cycling=%d%s",
             len(snapshots),
             decision.occupied,
             decision.occupied - decision.failed,
             decision.failed,
             decision.internal_errors,
+            decision.cameras,
+            len(decision.dark),
             len(faulted),
             len(off),
             len(decision.cycles),
@@ -282,6 +289,29 @@ class Watchdog:
                 _summarise([o.board for o in observations if not o.ok]),
             )
 
+        if decision.camera_breaker:
+            log.error(
+                "camera breaker: %d of %d cameras send no video; restarting no "
+                "board for its camera. Suspect the stream server on the gateway, "
+                "not the boards: %s",
+                len(decision.dark), decision.cameras, _summarise(list(decision.dark)),
+            )
+        for board, why in decision.attention:
+            log.error("%s %s", board, why)
+
+    def log_dark_camera(self, obs: Observation, decision: Decision) -> None:
+        failures = self.states.get(obs.board, BoardState()).camera_failures
+        if obs.board in decision.dark:
+            log.warning(
+                "%s camera sends no video (%d consecutive, cycles at %d): %s",
+                obs.board, failures, self.cfg.camera_fail_threshold, obs.camera_detail,
+            )
+        else:
+            log.info(
+                "%s camera sends no video yet, the board has just started: %s",
+                obs.board, obs.camera_detail,
+            )
+
     def run_cycles(self, decision: Decision) -> None:
         if not decision.cycles:
             return
@@ -291,6 +321,9 @@ class Watchdog:
 
     def cycle(self, board: Board, reason: Reason) -> None:
         log.warning("%s cycling PoE: %s", board, reason.value)
+        if reason is Reason.CAMERA:
+            # Counted whether or not the cycle works, as recover_one does.
+            self.states.setdefault(board, BoardState()).camera_cycles += 1
         # Recorded BEFORE the write: if this process dies between the off and
         # the on, the next sweep must know the port was left off by us rather
         # than by a person at the board page.
@@ -345,10 +378,13 @@ class Watchdog:
         signal.signal(signal.SIGTERM, self._request_shutdown)
         signal.signal(signal.SIGINT, self._request_shutdown)
         log.info(
-            "fleet watchdog starting: interval=%.0fs threshold=%d off=%.0fs "
+            "fleet watchdog starting: interval=%.0fs threshold=%d "
+            "camera-threshold=%d camera-cycles=%d off=%.0fs "
             "exit-after=%d unhealthy sweeps; "
             "the first sweep only observes",
-            self.cfg.interval, self.cfg.fail_threshold, self.cfg.poe_off_seconds,
+            self.cfg.interval, self.cfg.fail_threshold,
+            self.cfg.camera_fail_threshold, self.cfg.max_camera_cycles,
+            self.cfg.poe_off_seconds,
             self.cfg.unhealthy_exit_after,
         )
         unhealthy_streak = 0

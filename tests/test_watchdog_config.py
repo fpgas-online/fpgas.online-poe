@@ -169,3 +169,5 @@ def test_the_new_health_settings_have_defaults(tmp_path):
     """))
     assert cfg.unhealthy_exit_after == 3
     assert cfg.max_recovery_attempts == 3
+    assert cfg.camera_fail_threshold == 4
+    assert cfg.max_camera_cycles == 2

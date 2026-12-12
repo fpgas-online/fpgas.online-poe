@@ -43,6 +43,13 @@ _DEFAULTS: dict[str, object] = {
     # (clearing a fault, or re-enabling a port left off) before the watchdog
     # stops trying and just reports it. Reset the moment the port delivers.
     "max_recovery_attempts": 3,
+    # Consecutive sweeps a board that answers may have a camera and send no
+    # video before it is cycled. Longer than fail_threshold: the camera unit
+    # gives itself three minutes to start and restarts itself on a failure.
+    "camera_fail_threshold": 4,
+    # Power cycles of one board for its camera before it is only reported.
+    # Given back when the camera sends video. 0: report, never cycle.
+    "max_camera_cycles": 2,
 }
 
 _REQUIRED = ("switches_config", "pib_network", "ssh_key", "known_hosts")
@@ -76,6 +83,8 @@ class WatchdogConfig:
     ssh_user: str = "pi"
     unhealthy_exit_after: int = 3
     max_recovery_attempts: int = 3
+    camera_fail_threshold: int = 4
+    max_camera_cycles: int = 2
     exclude: Mapping[int, frozenset[int]] = field(default_factory=dict)
 
 
