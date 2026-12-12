@@ -15,12 +15,26 @@ from fleet_watchdog.config import WatchdogConfig
 from fleet_watchdog.switches import Board, PortSnapshot
 
 
+class Camera(str, enum.Enum):
+    """What a board's own fpgas-cam.service says about its camera."""
+
+    WORKING = "working"
+    NONE = "no camera"
+    NO_PACKAGE = "no camera package"
+    NO_VIDEO = "no video"
+
+
 @dataclass(frozen=True)
 class Observation:
     board: Board
+    # The board answered. Says nothing about its camera.
     ok: bool
     uptime_s: float | None
     error: str | None
+    # None when the board did not answer, so nothing is known.
+    camera: Camera | None = None
+    # With NO_VIDEO, the state of the unit, for the journal.
+    camera_detail: str = ""
     # True when the probe itself raised rather than the board failing to
     # answer. Counts as a failure (it is evidence the watchdog is broken, so
     # it should feed the breaker) but never justifies cutting power: a bug in

@@ -5,8 +5,11 @@ import os
 import stat
 import textwrap
 
+import pytest
+
 from fleet_watchdog.config import WatchdogConfig
-from fleet_watchdog.probe import REMOTE_COMMAND, SshProbe, probe_all
+from fleet_watchdog.policy import Camera
+from fleet_watchdog.probe import REMOTE_COMMAND, CameraUnreadable, SshProbe, parse_output, probe_all
 from fleet_watchdog.switches import make_board
 
 BOARD = make_board(2, 42, "10.21")
@@ -21,6 +24,12 @@ def cfg(**overrides):
         ssh_timeout=2,
     )
     return dataclasses.replace(base, **overrides)
+
+
+def shown(load="loaded", active="active", sub="running", result="success", status="0"):
+    """What `systemctl show` prints for the camera unit (order as systemd 257 prints it)."""
+    return (f"Result={result}\nExecMainStatus={status}\nLoadState={load}\n"
+            f"ActiveState={active}\nSubState={sub}\n")
 
 
 def fake_ssh(tmp_path, monkeypatch, body):
@@ -53,13 +62,19 @@ def test_the_command_never_allocates_a_pty():
     assert "-t" not in argv
 
 
-def test_a_healthy_board_reports_its_uptime(tmp_path, monkeypatch):
-    fake_ssh(tmp_path, monkeypatch, """
-        print("12345.67 98765.43")
-    """)
+def test_a_healthy_board_reports_its_uptime_and_its_camera(tmp_path, monkeypatch):
+    fake_ssh(tmp_path, monkeypatch, '''
+        print("""12345.67 98765.43
+        Result=success
+        ExecMainStatus=0
+        LoadState=loaded
+        ActiveState=active
+        SubState=running""".replace(" " * 8, ""))
+    ''')
     o = SshProbe(cfg())(BOARD)
     assert o.ok is True
     assert o.uptime_s == 12345.67
+    assert o.camera is Camera.WORKING
     assert o.error is None
 
 
@@ -116,8 +131,8 @@ def test_a_host_key_mismatch_is_a_failure_not_a_crash(tmp_path, monkeypatch):
 
 
 def test_probe_all_returns_one_observation_per_board(tmp_path, monkeypatch):
-    fake_ssh(tmp_path, monkeypatch, """
-        print("100.0 200.0")
+    fake_ssh(tmp_path, monkeypatch, f"""
+        print({"100.0 200.0" + chr(10) + shown()!r})
     """)
     boards = [make_board(2, p, "10.21") for p in range(1, 6)]
     results = probe_all(SshProbe(cfg()), boards, concurrency=4)
@@ -135,3 +150,79 @@ def test_probe_all_survives_a_probe_that_raises():
     assert len(results) == 3
     assert all(not o.ok for o in results)
     assert all("boom" in o.error for o in results)
+
+
+# -- the camera, as the board's own fpgas-cam.service reports it -------------
+
+
+def test_the_camera_unit_is_read_in_the_same_ssh_command():
+    assert REMOTE_COMMAND.startswith("cat /proc/uptime; ")
+    assert REMOTE_COMMAND.endswith(" fpgas-cam.service")
+    for prop in ("LoadState", "ActiveState", "SubState", "Result", "ExecMainStatus"):
+        assert prop in REMOTE_COMMAND
+
+
+@pytest.mark.parametrize("show,expected", [
+    (shown(), Camera.WORKING),
+    (shown(active="failed", sub="failed", result="exit-code", status="78"), Camera.NONE),
+    (shown(load="not-found", active="inactive", sub="dead"), Camera.NO_PACKAGE),
+    # no video yet, or between two tries
+    (shown(active="activating", sub="start"), Camera.NO_VIDEO),
+    (shown(active="activating", sub="auto-restart", result="watchdog", status="1"), Camera.NO_VIDEO),
+    # held by a process stuck in the kernel: first deactivating, then failed
+    (shown(active="deactivating", sub="final-sigkill", result="exit-code", status="79"), Camera.NO_VIDEO),
+    (shown(active="failed", sub="failed", result="exit-code", status="79"), Camera.NO_VIDEO),
+    (shown(active="inactive", sub="dead"), Camera.NO_VIDEO),
+    (shown(load="bad-setting", active="inactive", sub="dead"), Camera.NO_VIDEO),
+    # 78 of the run before, while the unit is being started again
+    (shown(active="activating", sub="start", status="78"), Camera.NO_VIDEO),
+])
+def test_what_each_state_of_the_camera_unit_means(show, expected):
+    o = parse_output(BOARD, "500.0 900.0\n" + show)
+    assert o.ok is True
+    assert o.camera is expected
+
+
+def test_a_dead_camera_says_what_the_unit_said():
+    show = shown(active="failed", sub="failed", result="exit-code", status="79")
+    o = parse_output(BOARD, "500.0 900.0\n" + show)
+    assert "failed" in o.camera_detail
+    assert "status 79" in o.camera_detail
+
+
+@pytest.mark.parametrize("show", [
+    "",
+    shown().replace("ActiveState=active\n", ""),
+    shown().replace("LoadState=loaded\n", ""),
+    shown(status=""),
+    shown(active="on-holiday"),
+])
+def test_a_camera_state_that_cannot_be_read_is_never_a_dead_camera(show):
+    with pytest.raises(CameraUnreadable):
+        parse_output(BOARD, "500.0 900.0\n" + show)
+
+
+def test_a_failing_systemctl_is_our_probe_error_not_a_dead_board(tmp_path, monkeypatch):
+    """The board answered: it sent its uptime. That the second half of the
+    command failed must not look like a board that does not answer, which is
+    power-cycled."""
+    fake_ssh(tmp_path, monkeypatch, """
+        import sys
+        print("500.0 900.0")
+        print("Failed to connect to system scope bus", file=sys.stderr)
+        sys.exit(1)
+    """)
+    [o] = probe_all(SshProbe(cfg()), [BOARD], concurrency=1)
+    assert o.internal is True
+    assert "Failed to connect to system scope bus" in o.error
+
+
+def test_a_hanging_systemctl_is_our_probe_error_not_a_dead_board(tmp_path, monkeypatch):
+    fake_ssh(tmp_path, monkeypatch, """
+        import time
+        print("500.0 900.0", flush=True)
+        time.sleep(60)
+    """)
+    [o] = probe_all(SshProbe(cfg(ssh_timeout=1)), [BOARD], concurrency=1)
+    assert o.internal is True
+    assert "timed out" in o.error
