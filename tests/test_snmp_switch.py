@@ -406,7 +406,7 @@ def test_when_off_fails_on_is_still_sent_and_reset_can_be_pressed_again(flaky_on
     flaky_on["off"] = 1
     r = post("/toggle", {"port": "9"})
     assert r.status_code == 502
-    assert "could not be switched off" in r.json()["error"] and "the port is on" in r.json()["error"]
+    assert "may or may not have restarted" in r.json()["error"] and "the port is on" in r.json()["error"]
     assert legacy_switch == [("set", "9", "2"), ("set", "9", "1")]
     assert post("/toggle", {"port": "9"}).status_code == 200
 
@@ -966,11 +966,35 @@ def test_a_reset_whose_on_reads_back_as_nothing_is_not_a_success(scripted, no_re
     assert caches["poe-rate-limit"]._cache == {}
 
 
-def test_a_failure_text_for_the_visitor_never_carries_the_switchs_error(scripted):
-    scripted(*[OSError(f"connect to {ADDRESS} failed")] * (views.ON_ATTEMPTS + 1))
+@pytest.mark.parametrize("off, on, says", [
+    ("off", "fails", "was switched off and the switch did not confirm switching it back on"),
+    ("fails", "fails", "confirmed neither"),
+    ("fails", "on", "may or may not have restarted"),
+])
+def test_a_failure_text_for_the_visitor_never_carries_the_switchs_error(scripted, off, on, says):
+    lost = OSError(f"connect to {ADDRESS} failed")
+    scripted(lost if off == "fails" else off, *([lost] * views.ON_ATTEMPTS if on == "fails" else [on]))
     r = post("/toggle", {"switch": 2, "port": PORT})
     assert r.status_code == 502 and ADDRESS not in r.json()["error"]
-    assert "The port may be off" in r.json()["error"]
+    assert says in r.json()["error"]
+
+
+def test_an_off_without_an_answer_is_not_called_a_reset_that_did_not_happen(scripted):
+    # the switch may have taken the off and only its answer was lost
+    scripted(TimeoutError("no answer"), "on")
+    error = post("/toggle", {"switch": 2, "port": PORT}).json()["error"]
+    assert "nothing was reset" not in error and "the port is on" in error
+
+
+def test_any_failure_to_read_the_state_is_a_502_with_a_fixed_text(switch_2_untouchable, monkeypatch, caplog):
+    class Unreadable:
+        def state(self):
+            raise OSError(f"no route to {ADDRESS}")
+    monkeypatch.setattr(views, "open_port", lambda ref: Unreadable())
+    r = post("/status", {"switch": 2, "port": PORT})
+    assert r.status_code == 502
+    assert r.json()["error"].startswith("switch:") and ADDRESS not in r.json()["error"]
+    assert ADDRESS in caplog.text
 
 
 def test_a_reset_whose_on_failed_still_releases_the_board_lost_power(scripted, no_release):

@@ -155,7 +155,13 @@ def status(ref):
     # get_state (it's a getter yo.)
 
     # no status-log line: every viewer of the board would get one for each page load
-    return JsonResponse({'state': open_port(ref).state()})
+    try:
+        return JsonResponse({'state': open_port(ref).state()})
+    except (NetgearSwitchError, PoeConfigError, PoeSwitchError):
+        raise  # poe_view answers these
+    except Exception:
+        log.exception("%s: reading the state failed", ref)
+        return JsonResponse({'error': f'switch: {ref} could not be read; its power state is not known'}, status=502)
 
 
 class CycleHeld(Exception):
@@ -260,7 +266,9 @@ def _cycle(ref, why=""):
         if not off_taken:
             release_toggle_claim(ref)
             raise CycleFailed(
-                (f'switch: {ref} could not be switched off, so nothing was reset' if off_failed else
+                # an off without an answer may have been carried out all the same
+                (f'switch: the switch did not confirm switching {ref} off: the board may or may not have restarted'
+                 if off_failed else
                  f'switch: the switch did not switch {ref} off, so nothing was reset') +
                 '; the port is on. Reset can be pressed again at once')
     finally:
