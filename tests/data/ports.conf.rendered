@@ -1,0 +1,91 @@
+# Ansible managed
+# Per-port addressing: the dhcp-range tag is the receiving interface name
+# (dnsmasq implicitly tags a request with the name of the interface it
+# arrived on -- see tests/lab/RESULTS.md, "Summary for Tasks 8/9 templates").
+# No MAC addresses appear anywhere in this file by design.
+#
+# Lease time 5m on both per-port ranges (fpgas.online-infra issues #284, #230).
+# A port has one address and one device, and dnsmasq never hands a leased
+# address to another client (a different MAC and client identifier:
+# dnsmasq 2.91 src/dhcp.c address_allocate skips any address
+# lease_find_by_addr() returns), so a board swapped into a port gets no
+# address until the old board's lease runs out: the lease time is the
+# longest a swapped-in board is stranded.
+interface=v2101
+# v4: the range's netmask must be broader than /32 so its implied network
+# contains the gw's own 10.21.0.1/32 address on this interface
+# (RESULTS.md, v4-single-range-by-tag -- a literal /32 here makes dnsmasq
+# refuse the request with "no address range available").
+dhcp-range=tag:v2101,10.21.1.1,10.21.1.1,255.255.0.0,5m
+# v6: off-link MUST precede the prefix-length field (64), and 64 must match
+# the gw's own /64 address on this interface, not /128 (RESULTS.md,
+# v6-single-range-by-tag). off-link clears the RA on-link (L) bit so Pi
+# traffic routes via the gateway instead of assuming direct reachability.
+dhcp-range=tag:v2101,2404:e80:a137:2101::1,2404:e80:a137:2101::1,off-link,64,5m
+host-record=pi-sw1-p1,pi-sw1-p1.fpgas.example,10.21.1.1,2404:e80:a137:2101::1
+interface=v2102
+# v4: the range's netmask must be broader than /32 so its implied network
+# contains the gw's own 10.21.0.1/32 address on this interface
+# (RESULTS.md, v4-single-range-by-tag -- a literal /32 here makes dnsmasq
+# refuse the request with "no address range available").
+dhcp-range=tag:v2102,10.21.1.2,10.21.1.2,255.255.0.0,5m
+# v6: off-link MUST precede the prefix-length field (64), and 64 must match
+# the gw's own /64 address on this interface, not /128 (RESULTS.md,
+# v6-single-range-by-tag). off-link clears the RA on-link (L) bit so Pi
+# traffic routes via the gateway instead of assuming direct reachability.
+dhcp-range=tag:v2102,2404:e80:a137:2101::2,2404:e80:a137:2101::2,off-link,64,5m
+host-record=pi-sw1-p2,pi-sw1-p2.fpgas.example,10.21.1.2,2404:e80:a137:2101::2
+# The setup / config port: its own boot tree (radios on, EEPROM unprotected,
+# fpgas.setup_port=1 on the kernel command line; docs/pi/setup-port.md).
+tftp-root=/srv/tftp/setup,v2102
+interface=v2201
+# v4: the range's netmask must be broader than /32 so its implied network
+# contains the gw's own 10.21.0.1/32 address on this interface
+# (RESULTS.md, v4-single-range-by-tag -- a literal /32 here makes dnsmasq
+# refuse the request with "no address range available").
+dhcp-range=tag:v2201,10.21.2.1,10.21.2.1,255.255.0.0,5m
+# v6: off-link MUST precede the prefix-length field (64), and 64 must match
+# the gw's own /64 address on this interface, not /128 (RESULTS.md,
+# v6-single-range-by-tag). off-link clears the RA on-link (L) bit so Pi
+# traffic routes via the gateway instead of assuming direct reachability.
+dhcp-range=tag:v2201,2404:e80:a137:2102::1,2404:e80:a137:2102::1,off-link,64,5m
+host-record=pi-sw2-p1,pi-sw2-p1.fpgas.example,10.21.2.1,2404:e80:a137:2102::1
+interface=v2202
+# v4: the range's netmask must be broader than /32 so its implied network
+# contains the gw's own 10.21.0.1/32 address on this interface
+# (RESULTS.md, v4-single-range-by-tag -- a literal /32 here makes dnsmasq
+# refuse the request with "no address range available").
+dhcp-range=tag:v2202,10.21.2.2,10.21.2.2,255.255.0.0,5m
+# v6: off-link MUST precede the prefix-length field (64), and 64 must match
+# the gw's own /64 address on this interface, not /128 (RESULTS.md,
+# v6-single-range-by-tag). off-link clears the RA on-link (L) bit so Pi
+# traffic routes via the gateway instead of assuming direct reachability.
+dhcp-range=tag:v2202,2404:e80:a137:2102::2,2404:e80:a137:2102::2,off-link,64,5m
+host-record=pi-sw2-p2,pi-sw2-p2.fpgas.example,10.21.2.2,2404:e80:a137:2102::2
+# The setup / config port: its own boot tree (radios on, EEPROM unprotected,
+# fpgas.setup_port=1 on the kernel command line; docs/pi/setup-port.md).
+tftp-root=/srv/tftp/setup,v2202
+interface=v2203
+# v4: the range's netmask must be broader than /32 so its implied network
+# contains the gw's own 10.21.0.1/32 address on this interface
+# (RESULTS.md, v4-single-range-by-tag -- a literal /32 here makes dnsmasq
+# refuse the request with "no address range available").
+dhcp-range=tag:v2203,10.21.2.3,10.21.2.3,255.255.0.0,5m
+# v6: off-link MUST precede the prefix-length field (64), and 64 must match
+# the gw's own /64 address on this interface, not /128 (RESULTS.md,
+# v6-single-range-by-tag). off-link clears the RA on-link (L) bit so Pi
+# traffic routes via the gateway instead of assuming direct reachability.
+dhcp-range=tag:v2203,2404:e80:a137:2102::3,2404:e80:a137:2102::3,off-link,64,5m
+host-record=pi-sw2-p3,pi-sw2-p3.fpgas.example,10.21.2.3,2404:e80:a137:2102::3
+
+# VLAN 1 quarantine on the untagged trunk: unconfigured ports land here,
+# visibly, instead of joining a per-port network. The trunk is the host's
+# own internal interface (eth-local) -- literally "eth-local" on tweed
+# (renamed via a MAC-matched systemd .link), but e.g. "enp0s3" in the QEMU
+# VM test, so this must be the variable, not a hardcoded name.
+interface=eth-local
+dhcp-range=tag:eth-local,10.21.0.128,10.21.0.150,255.255.255.0,1h
+
+# RA is enabled once, globally, for all per-port interfaces above (each
+# range's off-link flag shapes what gets advertised per-interface).
+enable-ra
