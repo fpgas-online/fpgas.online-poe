@@ -1,3 +1,6 @@
+import dataclasses
+
+import pytest
 from netgear_switch.models import VLANInfo, VlanMode
 
 from switch_setup.plan import (
@@ -164,3 +167,38 @@ def test_foreign_memberships():
     assert set(found) == set(range(1, 49))
     converged = [v for v in current if v.vlan_id not in (5, 21, 121)]
     assert foreign_memberships(converged, d) == {}
+
+
+def test_diff_removes_a_board_port_from_another_boards_vlan():
+    # the isolation that matters most: board 7 able to reach board 8
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    current = [dataclasses.replace(v, member_ports=v.member_ports | {7},
+                                   untagged_ports=v.untagged_ports | {7})
+               if v.vlan_id == 2208 else v for v in current]
+    assert ("membership", 2208, 7, VlanMode.EXCLUDED) in diff(current, pvids, d)
+
+
+def test_diff_leaves_a_stale_vlan_before_deleting_it():
+    d = desired_state(SPECS, 2)
+    current, pvids = welland_switch2_like(d)
+    current.append(vinfo(2199, "stale", member={7}, untagged={7}))
+    actions = diff(current, pvids, d)
+    assert (actions.index(("membership", 2199, 7, VlanMode.EXCLUDED))
+            < actions.index(("delete_vlan", 2199)))
+
+
+def test_diff_writes_the_management_vlan_last():
+    specs = [dataclasses.replace(s, management_vlan=5) for s in SPECS]
+    d = desired_state(specs, 2)
+    current, pvids = welland_switch2_like(d)
+    assert diff(current, pvids, d)[-1] == ("membership", 5, 41, VlanMode.EXCLUDED)
+
+
+@pytest.mark.parametrize("change", [
+    {"gateway_trunk_port": 47}, {"downstream_trunk_ports": (48,)},
+    {"house_uplink_port": 1}])
+def test_a_trunk_or_uplink_among_the_board_ports_is_refused(change):
+    specs = [SPECS[0], dataclasses.replace(SPECS[1], **change)]
+    with pytest.raises(ValueError, match="switch 2: port .* also an access port"):
+        desired_state(specs, 2)

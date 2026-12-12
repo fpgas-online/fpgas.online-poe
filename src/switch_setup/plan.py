@@ -11,8 +11,9 @@ from netgear_switch.models import VLANInfo, VlanMode
 OWN_RANGE = range(2101, 2349)  # the only VLAN IDs this tool may create/delete
 # Besides those VLANs, the tool owns every board (access) port's membership in
 # EVERY VLAN: a board port is an untagged member of its own VLAN and of nothing
-# else (fpgas.online-poe #16, #18). Trunk and uplink ports' memberships in
-# VLANs outside OWN_RANGE are never written.
+# else (fpgas.online-poe #16, #18). A removal outside OWN_RANGE rewrites that
+# VLAN's whole port list, trunk and uplink ports included: the plan never asks
+# for a change to those, and apply.py checks after each write that none came.
 
 
 def vlan_id(s: int, p: int) -> int:
@@ -32,6 +33,7 @@ class SwitchSpec:
     gateway_trunk_port: int
     downstream_trunk_ports: tuple[int, ...]
     house_uplink_port: int
+    management_vlan: int | None = None  # the VLAN the switch is managed in
 
 
 def _block(spec: SwitchSpec) -> frozenset[int]:
@@ -45,10 +47,20 @@ class DesiredState:
     tagged: dict[int, frozenset[int]]  # trunk port -> vlan set
     pvids: dict[int, int]
     board_ports: frozenset[int]        # access ports: in their own VLAN only
+    management_vlan: int | None = None
 
 
 def desired_state(specs: list[SwitchSpec], index: int) -> DesiredState:
     spec = next(s for s in specs if s.index == index)
+    # A trunk or uplink counted as a board port would be taken out of every
+    # VLAN but one: the gateway, or the switch itself, would go off the network.
+    for role, port in [("gateway_trunk_port", spec.gateway_trunk_port),
+                       ("house_uplink_port", spec.house_uplink_port),
+                       *[("downstream_trunk_ports", p)
+                         for p in spec.downstream_trunk_ports]]:
+        if port <= spec.access_ports:
+            raise ValueError(f"switch {index}: port {port} ({role}) is also an "
+                             f"access port (access_ports: {spec.access_ports})")
     behind = frozenset().union(
         *[_block(s) for s in specs if s.index > index] or [frozenset()])
     # This switch's own access VLANs (named for the Pi on each port) plus the
@@ -68,6 +80,7 @@ def desired_state(specs: list[SwitchSpec], index: int) -> DesiredState:
         tagged=tagged,
         pvids={p: vlan_id(index, p) for p in range(1, spec.access_ports + 1)},
         board_ports=frozenset(range(1, spec.access_ports + 1)),
+        management_vlan=spec.management_vlan,
     )
 
 
@@ -99,11 +112,12 @@ def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
     4. access PVIDs (port must already be a member)
     5. access ports leave every VLAN but their own, whatever its ID and
        whether tagged or untagged (only after the PVID has moved to the
-       port's own VLAN, so no port is left with a PVID it is not in)
+       port's own VLAN, so no port is left with a PVID it is not in). The
+       management VLAN comes last: should a write upset the trunk ports, it
+       happens, and stops the run, in a VLAN the switch is not managed through
     6. delete stale VLANs in OWN_RANGE
     VLANs are created and deleted only in OWN_RANGE. Outside it, the only
-    writes are step 5's removals of board ports; trunk and uplink ports'
-    memberships there are invisible to us.
+    writes are step 5's removals of board ports.
     """
     by_id = {v.vlan_id: v for v in current_vlans}
     creates: list[Action] = []
@@ -140,8 +154,9 @@ def diff(current_vlans: list[VLANInfo], current_pvids: dict[int, int],
             pvids.append(("pvid", port, vid))
 
     foreign = foreign_memberships(current_vlans, desired)
-    for vid, port in sorted((vid, port) for port, vids in foreign.items()
-                            for vid in vids):
+    for vid, port in sorted(((vid, port) for port, vids in foreign.items()
+                             for vid in vids),
+                            key=lambda vp: (vp[0] == desired.management_vlan, vp)):
         leave.append(("membership", vid, port, VlanMode.EXCLUDED))
 
     for vid in sorted(by_id):
