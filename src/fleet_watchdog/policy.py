@@ -169,6 +169,13 @@ def ports_to_recover(
             # forget the attempts -- a fault months from now deserves a full
             # budget rather than inheriting an exhausted one.
             states.setdefault(snap.board, BoardState()).recovery_attempts = 0
+            if snap.link_switched_off:
+                left_alone.append((
+                    snap.board,
+                    "the port's link is switched off at the switch, so no board "
+                    "can answer. Leaving it alone and not checking it. If nobody "
+                    "meant this, switch the link on at the switch dashboard",
+                ))
             continue
         state = states.setdefault(snap.board, BoardState())
         if state.recovery_attempts >= cfg.max_recovery_attempts:

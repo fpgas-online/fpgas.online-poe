@@ -187,17 +187,34 @@ FPGAS_SWITCH_COMMUNITY=public fpgas-switch-setup \
 
 ## fpgas-fleet-watchdog
 
-Sweeps every access port on every configured switch, checks the attached board
-answers an SSH login, and PoE-cycles anything that does not. Also recycles
-healthy boards that have been up longer than the configured maximum.
+Restarts boards that do not work, by a power cycle (off, 30 seconds, on) at the switch port. It never restarts a
+board that works: putting devices back to their default state is not its job.
+
+Every `interval` seconds it looks at every access port that delivers PoE, logs in to the board by ssh, and reads the
+board's uptime and the state of its `fpgas-cam.service`.
+
+| What it finds | What it does |
+|---------------|--------------|
+| The board does not answer | Restarts it after `fail_threshold` sweeps in a row |
+| The board answers, has a camera and sends no video | Restarts it after `camera_fail_threshold` sweeps in a row, at most `max_camera_cycles` times, then reports it every sweep until video is back |
+| No camera, or no camera package | Nothing: healthy |
+| The board answers, but the state of its camera cannot be read | Reports an error of its own; never restarts for it |
+| The switch reports a PoE fault on the port | Clears it, at most `max_recovery_attempts` times, then reports it every sweep |
+| Somebody switched the port's power or link off | Leaves it off and says so every sweep |
+
+The camera's state is the unit's: `active` is a working camera, an end with status 78 is no camera, an absent unit is
+no camera package, anything else is no video. `active` means that the gateway gets video only with the unit of
+[fpgas.online-cam PR 29](https://github.com/fpgas-online/fpgas.online-cam/pull/29), so that has to be in the Pis' root
+before this service is switched on.
 
 Deployed by the [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra)
 `fleet-watchdog` role as a systemd service on the gateway. Configuration is
-`/etc/fpgas/watchdog.yml`; SNMP write communities come from the environment as
+`/etc/fpgas/watchdog.yml`, where a key it does not know stops the service (the settings and their defaults are in
+`src/fleet_watchdog/config.py`); SNMP write communities come from the environment as
 `FPGAS_SWITCH_COMMUNITY_<index>`, the same variables the PoE web views use.
 
 ```bash
-# one sweep, decide and log, change nothing
+# one sweep: name the boards that do not work, change nothing
 fpgas-fleet-watchdog --config /etc/fpgas/watchdog.yml --once --dry-run --verbose
 
 # run the loop in the foreground
@@ -210,11 +227,16 @@ and that is exactly the board worth rescuing.
 
 Safety behaviour worth knowing before running it:
 
-- The first sweep after any start observes only and cycles nothing.
-- If at least `breaker_min_failures` boards fail and they are more than
-  `breaker_fraction` of the occupied ports, it cycles nothing and logs an error.
+- The first sweep after any start restarts no board.
+- If at least `breaker_min_failures` boards do not answer and they are more than
+  `breaker_fraction` of the occupied ports, it restarts nothing and logs an error.
   Most of the fleet failing at once usually means the watchdog is broken, not
   the fleet.
+- The same limits hold for cameras, judged on the boards that have one, and so does every camera dark at once where
+  there are two or more: that is the stream server. It then restarts no board for its camera, and goes on restarting
+  boards that do not answer.
+- A board that started less than `boot_grace` seconds ago is not judged on its camera, and one that this service
+  restarted is not restarted again in that time.
 - Trunk and uplink ports are passed to the switch as protected, so a write to
   one raises rather than cutting the link to another switch.
 

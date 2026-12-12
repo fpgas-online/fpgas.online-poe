@@ -6,6 +6,7 @@ a half-finished cycle were both invisible forever. These are the rules and the
 mechanism that fix that.
 """
 
+import dataclasses
 import textwrap
 
 import pytest
@@ -14,7 +15,7 @@ from netgear_switch.snmp_write import PoeCycleTimeouts
 from netgear_switch.virtual.server import VirtualSwitch
 
 from fleet_watchdog.config import WatchdogConfig, load_config
-from fleet_watchdog.policy import BoardState, Reason, Recovery, ports_to_recover
+from fleet_watchdog.policy import BoardState, Observation, Reason, Recovery, ports_to_recover
 from fleet_watchdog.service import Watchdog
 from fleet_watchdog.switches import PortSnapshot, make_board
 
@@ -34,11 +35,12 @@ def cfg(**kw):
     return WatchdogConfig(**base)
 
 
-def snap(port, detect, admin_enabled=True):
+def snap(port, detect, admin_enabled=True, link_enabled=True):
     return PortSnapshot(
         board=make_board(2, port, "10.21"),
         detect=detect,
         admin_enabled=admin_enabled,
+        link_enabled=link_enabled,
         power_mw=None,
     )
 
@@ -93,6 +95,17 @@ def test_a_searching_port_is_left_alone():
 def test_a_delivering_port_is_left_alone():
     recover, attention, left = ports_to_recover([snap(44, PoEDetect.DELIVERING)], {}, cfg(), 0.0)
     assert (recover, attention, left) == ([], [], [])
+
+
+def test_a_link_somebody_switched_off_is_left_alone_and_reported():
+    """The switch dashboard's link badge. The port still supplies power, so
+    its board looks dead from here, and no power cycle would bring it back."""
+    ports = [snap(44, PoEDetect.DELIVERING, link_enabled=False)]
+    for _ in range(3):
+        recover, attention, left = ports_to_recover(ports, {}, cfg(), 0.0)
+        assert (recover, attention) == ([], [])
+        assert [b.port for b, _ in left] == [44]
+        assert "link is switched off" in left[0][1]
 
 
 def test_recovery_gives_up_after_the_configured_attempts():
@@ -235,6 +248,25 @@ def test_a_sweep_leaves_a_port_somebody_else_switched_off(config_path, caplog):
 
     assert admin_enabled(wd, 20) is False
     assert any("did not switch it off" in r.message for r in caplog.records)
+
+
+def test_a_board_whose_link_is_switched_off_is_neither_probed_nor_cycled(config_path):
+    probed = []
+
+    def probe(board):
+        probed.append(board.port)
+        return Observation(board=board, ok=False, uptime_s=None, error="timed out")
+
+    wd = build(config_path)
+    wd.probe = probe
+    wd.cfg = dataclasses.replace(wd.cfg, fail_threshold=1, exclude={2: frozenset({FAULTED_PORT})})
+    wd.first_sweep = False
+    wd.switch(2).set_port_enabled(44, False)
+
+    d = wd.sweep(dry_run=True)
+
+    assert probed == [48]
+    assert [b.port for b, _ in d.cycles] == [48]
 
 
 def test_a_cycle_that_fails_leaves_the_board_marked_stranded(config_path, monkeypatch):

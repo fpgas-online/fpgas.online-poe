@@ -203,7 +203,7 @@ class Watchdog:
         snapshots, switch_errors = self.scan()
         self.recover(snapshots, dry_run=dry_run)
 
-        boards = [s.board for s in snapshots if s.delivering]
+        boards = [s.board for s in snapshots if s.delivering and not s.link_switched_off]
         observations = probe_all(self.probe, boards, self.cfg.probe_concurrency)
         decision = decide(
             observations, self.states, self.cfg, self.clock(), self.first_sweep

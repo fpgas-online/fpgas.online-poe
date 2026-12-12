@@ -29,7 +29,7 @@ class Board:
 
 @dataclass(frozen=True)
 class PortSnapshot:
-    """One access port's PoE state, as read in a single sweep.
+    """One access port's state, as read in a single sweep.
 
     The watchdog used to see only DELIVERING ports, which made two different
     problems invisible in the same way: a port the switch had faulted off, and
@@ -41,11 +41,19 @@ class PortSnapshot:
     board: Board
     detect: PoEDetect
     admin_enabled: bool
+    # The port's link (ifAdminStatus), switched apart from its PoE.
+    link_enabled: bool
     power_mw: int | None
 
     @property
     def delivering(self) -> bool:
         return self.detect is PoEDetect.DELIVERING
+
+    @property
+    def link_switched_off(self) -> bool:
+        """Powered, but somebody switched the port's link off at the switch
+        (the dashboard's link badge), so no board can answer through it."""
+        return self.delivering and not self.link_enabled
 
     @property
     def faulted(self) -> bool:
@@ -123,15 +131,18 @@ def scan_ports(
 ) -> list[PortSnapshot]:
     """Every access port the watchdog is allowed to touch, whatever its state.
 
-    One SNMP read per switch per sweep; the callers filter this rather than
-    asking the switch again.
+    Two SNMP reads per switch per sweep; the callers filter this rather than
+    asking the switch again. A port the switch lists for PoE but not among its
+    ports raises: its link is not known, and the sweep skips that switch.
     """
     skip = excluded | protected_ports(spec)
+    link_enabled = {port.port: port.admin_enabled for port in sw.get_ports()}
     return [
         PortSnapshot(
             board=make_board(spec.index, status.port, pib_network),
             detect=status.detect,
             admin_enabled=status.admin_enabled,
+            link_enabled=link_enabled[status.port],
             power_mw=status.power_mw,
         )
         for status in sw.get_poe()

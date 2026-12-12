@@ -9,7 +9,7 @@ from netgear_switch.virtual.server import VirtualSwitch
 
 from fleet_watchdog.cli import main
 from fleet_watchdog.config import load_config
-from fleet_watchdog.policy import Decision, Observation, Reason
+from fleet_watchdog.policy import Camera, Decision, Observation, Reason
 from fleet_watchdog.service import Watchdog
 
 DELIVERING = {44, 48}
@@ -110,6 +110,21 @@ def test_a_board_failing_twice_is_cycled(config_path):
     wd.sweep()
     d = wd.sweep()
     assert 44 in [b.port for b, _ in d.cycles]
+    assert poe_detect(wd, 44) == "delivering"  # off, dwell, back on
+
+
+def test_a_board_whose_camera_stays_dark_is_cycled_through_the_switch(config_path, caplog):
+    def probe(board):
+        camera = Camera.NO_VIDEO if board.port == 44 else Camera.WORKING
+        return Observation(board=board, ok=True, uptime_s=36000.0, error=None, camera=camera)
+
+    wd = watchdog(config_path, probe)
+    for _ in range(3):
+        assert wd.sweep().cycles == ()
+    with caplog.at_level(logging.WARNING):
+        d = wd.sweep()
+    assert [(b.port, why) for b, why in d.cycles] == [(44, Reason.CAMERA)]
+    assert any("pi-sw2-p44" in r.message and "cycling PoE: camera sends no video" in r.message for r in caplog.records)
     assert poe_detect(wd, 44) == "delivering"  # off, dwell, back on
 
 
