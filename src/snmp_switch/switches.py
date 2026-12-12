@@ -17,6 +17,7 @@ Two deployment shapes exist and both must keep working:
 Neither configured is a service error (503), not a traceback.
 """
 
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -25,8 +26,10 @@ from asgiref.sync import async_to_sync
 from netgear_switch import SyncSwitch, get_model
 
 from snmp_switch.utils import mk_params, snmp_get_state, snmp_set_state
-from switch_setup.cli import load_specs
+from switch_setup.cli import SwitchesFileError, load_specs
 from switch_setup.plan import SwitchSpec
+
+log = logging.getLogger(__name__)
 
 CONFIG_ENV = "FPGAS_SWITCHES_CONFIG"
 COMMUNITY_ENV = "FPGAS_SWITCH_COMMUNITY"
@@ -139,8 +142,17 @@ def is_access_port(spec, port):
             and port not in spec.downstream_trunk_ports)
 
 
+def _specs():
+    """The switches of the file CONFIG_ENV names. What is wrong with it goes to the log, not to a visitor."""
+    try:
+        return load_specs(os.environ[CONFIG_ENV])
+    except SwitchesFileError as exc:
+        log.exception("the switches file cannot be used")
+        raise PoeConfigError(f"PoE control is not configured: the file {CONFIG_ENV} names cannot be used") from exc
+
+
 def _library_ref(body, port):
-    specs = load_specs(os.environ[CONFIG_ENV])
+    specs = _specs()
     index = body.get("switch")
     if index is None:
         if len(specs) != 1:
@@ -216,7 +228,7 @@ def configured_specs():
     order; [] when the file is not configured (the legacy scheme or nothing)."""
     if CONFIG_ENV not in os.environ:
         return []
-    return load_specs(os.environ[CONFIG_ENV])
+    return _specs()
 
 
 def legacy_configured():
