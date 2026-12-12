@@ -234,13 +234,10 @@ class Watchdog:
         return None
 
     def may_cut(self, board: Board, reason: Reason | None) -> bool:
-        if self._shutdown:
-            why: str | None = "this service was asked to stop"
-        else:
-            try:
-                why = self.why_not(board, reason)
-            except Exception as exc:  # noqa: BLE001 - not known is no
-                why = f"the last look at it failed: {exc}"
+        try:
+            why = self.why_not(board, reason)
+        except Exception as exc:  # noqa: BLE001 - not known is no
+            why = f"the last look at it failed: {exc}"
         if why:
             log.warning("%s left alone: %s", board, why)
         return why is None

@@ -298,6 +298,28 @@ def test_a_stop_in_the_dwell_finishes_that_cycle_and_starts_no_other(build, tmp_
     assert not any(s.switched_off for s in on_disk(tmp_path).values())
 
 
+def test_a_stop_ends_the_wait_for_a_board_that_does_not_come_back(build):
+    """The port is on by then. The wait would be a minute, and the clock of
+    this test never gets there."""
+    switch = ports()
+    wd = due(build(switch))
+    wd.poe_timeouts = PoeCycleTimeouts(5.0, 5.0, 0.0)
+    polls = []
+
+    def dwell(seconds):
+        switch.detect[DEAD.port] = PoEDetect.SEARCHING
+
+    def wait(seconds):
+        polls.append(seconds)
+        assert len(polls) < 10, "it goes on waiting"
+        wd._request_shutdown(15, None)
+
+    wd.sleep, wd.wait = dwell, wait
+    wd.sweep()
+    assert len(polls) == 1
+    assert switch.off == set()
+
+
 def test_a_stop_during_the_probes_makes_no_power_cycle(build):
     switch = ports()
     wd = due(build(switch))

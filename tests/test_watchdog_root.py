@@ -241,6 +241,14 @@ def test_not_even_a_fault_is_cleared_during_an_update(service, root, caplog):
     assert service.fake[2].log == []
 
 
+def test_a_dry_run_during_an_update_does_not_propose_to_clear_a_fault(service, root, caplog):
+    root(update_lock=line(60))
+    with caplog.at_level(logging.WARNING):
+        service.sweep(dry_run=True)
+    said = [r.message for r in caplog.records if "PoE fault" in r.message]
+    assert len(said) == 1 and "not cleared in this sweep: the boards' root is being updated" in said[0]
+
+
 def test_an_update_that_is_stuck_is_an_error_line(service, root, caplog):
     root(update_lock=line(DAY + 60))
     with caplog.at_level(logging.WARNING):
