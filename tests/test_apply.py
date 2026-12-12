@@ -270,6 +270,60 @@ def test_fails_when_the_live_table_still_has_the_board_port(s3300, monkeypatch):
         assert err.value.remaining == [] and err.value.foreign[4] == [5]
 
 
+def live_table(client, monkeypatch, egress=None, untagged=None):
+    """Make the live VLAN table's two walks answer egress(vbs), untagged(vbs)."""
+    walk = client.walk
+    edit = {oids.DOT1Q_VLAN_CURRENT_EGRESS: egress,
+            oids.DOT1Q_VLAN_CURRENT_UNTAGGED: untagged}
+    monkeypatch.setattr("switch_setup.apply.LIVE_WAIT", 0)
+    monkeypatch.setattr(client, "walk", lambda oid: (
+        edit[oid](walk(oid)) if edit.get(oid) else walk(oid)))
+
+
+def test_a_healthy_switch_passes_the_live_check_with_nothing_to_write(s3300):
+    _, client, sw = s3300
+    converge(sw, S3300_SPECS, 2, apply=True, client=client)
+    for apply in (True, False):
+        assert converge(sw, S3300_SPECS, 2, apply=apply, client=client) == []
+
+
+def test_a_switch_without_a_live_table_is_not_called_converged(s3300, monkeypatch):
+    # the library's walk gives an absent table as an empty one
+    _, client, sw = s3300
+    live_table(client, monkeypatch, egress=lambda vbs: [])
+    with pytest.raises(ApplyError, match="no live VLAN table"):
+        converge(sw, S3300_SPECS, 2, apply=True, client=client)
+    for apply in (True, False):      # nothing to write now: an ordinary error
+        with pytest.raises(SnmpError, match="no live VLAN table"):
+            converge(sw, S3300_SPECS, 2, apply=apply, client=client)
+
+
+@pytest.mark.parametrize("part", ["egress", "untagged"])
+def test_a_board_port_missing_from_its_own_vlan_in_the_live_table(
+        s3300, monkeypatch, part):
+    _, client, sw = s3300
+    converge(sw, S3300_SPECS, 2, apply=True, client=client)
+    live_table(client, monkeypatch, **{
+        part: lambda vbs: [vb for vb in vbs if not vb.oid.endswith(".2203")]})
+    with pytest.raises(NotConverged) as err:
+        converge(sw, S3300_SPECS, 2, apply=True, client=client)
+    assert err.value.absent == {3: 2203} and err.value.foreign == {}
+    assert ("board port 3 is not an untagged member of its own VLAN 2203"
+            in str(err.value))
+
+
+def test_losing_the_switch_when_nothing_was_written_is_a_plain_error(
+        s3300, monkeypatch):
+    _, client, sw = s3300
+    converge(sw, S3300_SPECS, 2, apply=True, client=client)
+
+    def gone(vbs):
+        raise SnmpError("Timeout: No Response")
+    live_table(client, monkeypatch, egress=gone)
+    with pytest.raises(SnmpError, match="Timeout"):
+        converge(sw, S3300_SPECS, 2, apply=True, client=client)
+
+
 def test_fails_when_a_later_write_undoes_an_earlier_one(s3300):
     _, client, sw = s3300
 
