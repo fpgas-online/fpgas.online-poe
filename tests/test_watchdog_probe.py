@@ -47,31 +47,20 @@ def test_the_command_pins_the_key_the_known_hosts_and_batch_mode():
 
 
 def test_the_command_never_allocates_a_pty():
-    """A pty would write utmp and make the watchdog look like a logged-in user."""
+    """A pty would put the watchdog in the board's list of logged-in users."""
     argv = SshProbe(cfg()).command(BOARD)
     assert "-n" in argv
     assert "-t" not in argv
 
 
-def test_a_healthy_idle_board_reports_its_uptime(tmp_path, monkeypatch):
+def test_a_healthy_board_reports_its_uptime(tmp_path, monkeypatch):
     fake_ssh(tmp_path, monkeypatch, """
         print("12345.67 98765.43")
     """)
     o = SshProbe(cfg())(BOARD)
     assert o.ok is True
     assert o.uptime_s == 12345.67
-    assert o.in_use is False
     assert o.error is None
-
-
-def test_a_board_with_a_login_is_in_use(tmp_path, monkeypatch):
-    fake_ssh(tmp_path, monkeypatch, """
-        print("500.0 900.0")
-        print("pi       pts/0        2026-09-15 10:04 (10.21.0.1)")
-    """)
-    o = SshProbe(cfg())(BOARD)
-    assert o.ok is True
-    assert o.in_use is True
 
 
 def test_a_nonzero_exit_is_a_failure(tmp_path, monkeypatch):

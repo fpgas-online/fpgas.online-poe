@@ -42,24 +42,23 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
-        uptime_jitter_minutes: 0
         poe_off_seconds: 30
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
     return str(watchdog)
 
 
-def all_ok(uptime_s=3600.0, in_use=False):
+def all_ok(uptime_s=3600.0):
     def probe(board):
-        return Observation(board=board, ok=True, uptime_s=uptime_s, in_use=in_use, error=None)
+        return Observation(board=board, ok=True, uptime_s=uptime_s, error=None)
     return probe
 
 
 def all_dead(board_ports=None):
     def probe(board):
         if board_ports is None or board.port in board_ports:
-            return Observation(board=board, ok=False, uptime_s=None, in_use=False, error="timed out")
-        return Observation(board=board, ok=True, uptime_s=60.0, in_use=False, error=None)
+            return Observation(board=board, ok=False, uptime_s=None, error="timed out")
+        return Observation(board=board, ok=True, uptime_s=3600.0, error=None)
     return probe
 
 
@@ -132,14 +131,6 @@ def test_a_cycled_board_starts_its_boot_grace(config_path):
     assert wd.states[board].last_cycle is not None
 
 
-def test_an_uptime_cycle_happens_for_a_long_running_board(config_path):
-    wd = watchdog(config_path, all_ok(uptime_s=20 * 3600))
-    wd.sweep()
-    d = wd.sweep()
-    assert all(r.value == "uptime" for _, r in d.cycles)
-    assert len(d.cycles) == 2  # both occupied boards, cap is 2
-
-
 def test_a_sweep_logs_a_summary(config_path, caplog):
     wd = watchdog(config_path, all_ok())
     with caplog.at_level(logging.INFO):
@@ -148,11 +139,11 @@ def test_a_sweep_logs_a_summary(config_path, caplog):
 
 
 def test_a_cycle_is_logged_with_the_board_and_the_reason(config_path, caplog):
-    wd = watchdog(config_path, all_ok(uptime_s=20 * 3600))
+    wd = watchdog(config_path, all_dead({44}))
     wd.sweep()
     with caplog.at_level(logging.WARNING):
         wd.sweep()
-    assert any("pi-sw2-p44" in r.message and "uptime" in r.message for r in caplog.records)
+    assert any("pi-sw2-p44" in r.message and "cycling PoE: unreachable" in r.message for r in caplog.records)
 
 
 def test_a_failed_cycle_still_starts_its_boot_grace(config_path, monkeypatch):
@@ -296,30 +287,24 @@ def test_a_switch_that_cannot_be_reached_does_not_kill_the_sweep(tmp_path, monke
     assert any("switch 9" in r.message for r in caplog.records)
 
 
-def test_dry_run_can_report_cycling_when_boards_warrant_it(config_path, monkeypatch, caplog):
-    """cli.py must clear first_sweep before a dry-run sweep: policy.decide()
-    returns early on first_sweep, before building any cycle list, and a fresh
-    Watchdog always starts first_sweep=True. Left alone, `--once --dry-run`
-    could never propose a cycle, even though the deployment procedure and the
-    role README tell an operator to dry-run and read what it proposes.
+def test_a_single_dry_run_names_a_board_that_does_not_answer(config_path, monkeypatch, caplog):
+    """One sweep proposes no cycle, because every rule needs more than one in a
+    row. What an operator reads from it is which boards do not work.
 
     caplog, not capsys: main() calls logging.basicConfig(stream=sys.stdout),
-    which is a process-wide no-op after the first call in this test session,
-    so it can end up bound to an earlier test's capsys stream rather than
-    this one's. caplog attaches to the logger itself and sees every record
-    regardless.
+    which does nothing after the first call in this test session.
     """
     monkeypatch.setattr(
         "fleet_watchdog.probe.SshProbe.__call__",
         lambda self, board: Observation(
-            board=board, ok=True, uptime_s=20 * 3600, in_use=False, error=None
+            board=board, ok=board.port != 44, uptime_s=None, error="timed out"
         ),
     )
     with caplog.at_level(logging.INFO):
         rc = main(["--config", config_path, "--once", "--dry-run"])
     assert rc == 0
-    # both occupied boards are well past max_uptime_hours
-    assert any("cycling=2" in r.message for r in caplog.records)
+    assert any("pi-sw2-p44" in r.message and "1 consecutive, cycles at 2" in r.message for r in caplog.records)
+    assert any("cycling=0" in r.message for r in caplog.records)
 
 
 def test_the_cli_runs_one_sweep_and_exits_zero(config_path, capsys):

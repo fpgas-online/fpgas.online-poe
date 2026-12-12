@@ -174,7 +174,6 @@ def config_path(virtual_switch, tmp_path, monkeypatch):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
-        uptime_jitter_minutes: 0
     """))
     monkeypatch.setenv("FPGAS_SWITCH_COMMUNITY_2", virtual_switch.community)
     return str(watchdog)

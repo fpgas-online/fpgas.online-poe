@@ -31,10 +31,10 @@ def cfg(**kw):
     return WatchdogConfig(**base)
 
 
-def obs(port, ok=True, uptime_s=60.0, in_use=False, error=None, internal=False):
+def obs(port, ok=True, uptime_s=3600.0, error=None, internal=False):
     return Observation(
         board=make_board(2, port, "10.21"), ok=ok, uptime_s=uptime_s,
-        in_use=in_use, error=error, internal=internal,
+        error=error, internal=internal,
     )
 
 
@@ -276,7 +276,7 @@ def test_a_bad_config_is_fatal_rather_than_defaulted(tmp_path):
         pib_network: "10.21"
         ssh_key: /k
         known_hosts: /kh
-        max_uptime_hrs: 1
+        fail_treshold: 9
     """))
-    with pytest.raises(Exception, match="max_uptime_hrs"):
+    with pytest.raises(Exception, match="fail_treshold"):
         main(["--config", str(watchdog), "--once", "--dry-run"])

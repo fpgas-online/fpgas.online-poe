@@ -23,12 +23,12 @@ def boards(n, switch=2):
     return [make_board(switch, port, "10.21") for port in range(1, n + 1)]
 
 
-def ok(board, uptime_s=3600.0, in_use=False):
-    return Observation(board=board, ok=True, uptime_s=uptime_s, in_use=in_use, error=None)
+def ok(board, uptime_s=3600.0):
+    return Observation(board=board, ok=True, uptime_s=uptime_s, error=None)
 
 
 def dead(board, error="timed out"):
-    return Observation(board=board, ok=False, uptime_s=None, in_use=False, error=error)
+    return Observation(board=board, ok=False, uptime_s=None, error=error)
 
 
 def states(bs):
@@ -149,12 +149,23 @@ def test_a_board_with_no_prior_state_is_tracked():
     assert set(st) == set(bs)
 
 
-def test_the_decision_counts_reachable_and_in_use_boards():
+def test_the_decision_counts_occupied_and_failed_boards():
     bs = boards(4)
     st = states(bs)
-    obs = [ok(bs[0], in_use=True), ok(bs[1]), dead(bs[2]), dead(bs[3])]
+    obs = [ok(bs[0]), ok(bs[1]), dead(bs[2]), dead(bs[3])]
     d = decide(obs, st, cfg(), NOW, first_sweep=False)
-    assert (d.occupied, d.failed, d.in_use) == (4, 2, 1)
+    assert (d.occupied, d.failed) == (4, 2)
+
+
+def test_a_board_that_works_is_never_cycled_however_long_it_has_been_up():
+    """Putting devices back to their default state is another mechanism's job.
+    This one restarts what does not work."""
+    bs = boards(5)
+    st = states(bs)
+    obs = [ok(b, uptime_s=100 * 24 * 3600.0) for b in bs]
+    for sweep in range(5):
+        d = decide(obs, st, cfg(), NOW + 300 * sweep, first_sweep=False)
+        assert d.cycles == ()
 
 
 @pytest.mark.parametrize("threshold,expected", [(1, 1), (3, 0)])

@@ -1,10 +1,10 @@
 """The sweep loop: scan, recover, probe, decide, act, log.
 
 Reporting is the journal and nothing else, by design, so all state lives in
-this object's memory. Nothing here needs to survive a restart: board uptime is
-read from the board itself, a port left in a bad state is found again by the
-next scan, and the first sweep after any start only observes -- so a restart
-costs at most one sweep of latency.
+this object's memory. Nothing here needs to survive a restart: a port left in a
+bad state is found again by the next scan, a board that does not work is still
+not working, and the first sweep after any start only observes -- so a restart
+of this service costs a few sweeps of latency.
 
 That matters because this process is meant to exit when the world stops making
 sense, rather than logging into the void forever. systemd restarts it; if the
@@ -237,10 +237,9 @@ class Watchdog:
         for obs in observations:
             if obs.ok:
                 log.debug(
-                    "%s ok uptime=%s in_use=%s",
+                    "%s ok uptime=%s",
                     obs.board,
                     f"{obs.uptime_s / 3600:.1f}h" if obs.uptime_s is not None else "-",
-                    obs.in_use,
                 )
             elif obs.internal:
                 # probe_all already logged this one with its traceback; saying
@@ -257,18 +256,16 @@ class Watchdog:
         faulted = [s.board for s in snapshots if s.faulted]
         off = [s.board for s in snapshots if s.powered_off]
         log.info(
-            "sweep: ports=%d occupied=%d ok=%d failed=%d internal=%d in_use=%d "
-            "faulted=%d off=%d cycling=%d deferred=%d%s",
+            "sweep: ports=%d occupied=%d ok=%d failed=%d internal=%d "
+            "faulted=%d off=%d cycling=%d%s",
             len(snapshots),
             decision.occupied,
             decision.occupied - decision.failed,
             decision.failed,
             decision.internal_errors,
-            decision.in_use,
             len(faulted),
             len(off),
             len(decision.cycles),
-            len(decision.deferred),
             " BREAKER" if decision.breaker_tripped else "",
         )
         if decision.breaker_tripped:
@@ -284,8 +281,6 @@ class Watchdog:
                 "circuit breaker: failing boards: %s",
                 _summarise([o.board for o in observations if not o.ok]),
             )
-        for board, why in decision.deferred:
-            log.info("%s deferring scheduled cycle: %s", board, why)
 
     def run_cycles(self, decision: Decision) -> None:
         if not decision.cycles:
@@ -351,10 +346,9 @@ class Watchdog:
         signal.signal(signal.SIGINT, self._request_shutdown)
         log.info(
             "fleet watchdog starting: interval=%.0fs threshold=%d off=%.0fs "
-            "uptime=%.0fh cap=%.0fh exit-after=%d unhealthy sweeps; "
+            "exit-after=%d unhealthy sweeps; "
             "the first sweep only observes",
             self.cfg.interval, self.cfg.fail_threshold, self.cfg.poe_off_seconds,
-            self.cfg.max_uptime_hours, self.cfg.hard_cap_hours,
             self.cfg.unhealthy_exit_after,
         )
         unhealthy_streak = 0

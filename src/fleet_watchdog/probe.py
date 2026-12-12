@@ -1,13 +1,8 @@
-"""Ask one board whether it is alive, and whether anyone is using it.
+"""Ask one board whether it is alive.
 
 /proc/uptime rather than `uptime -s`: netbooted Pis have no RTC, so a boot
 timestamp is only as trustworthy as NTP, while seconds-since-boot needs no
-clock at all. Neither command needs sudo.
-
-`who` covers both ways in: the web terminal is webssh sshing into the board as
-pi, and direct ssh arrives through the gateway DNAT. Both land as sshd sessions
-with a pty, so both appear in utmp. The Django site knows about neither, so the
-board itself is the only place this information exists.
+clock at all.
 """
 
 from __future__ import annotations
@@ -23,7 +18,7 @@ from .switches import Board
 
 log = logging.getLogger("fleet_watchdog")
 
-REMOTE_COMMAND = "cat /proc/uptime; who"
+REMOTE_COMMAND = "cat /proc/uptime"
 
 
 class SshProbe:
@@ -35,8 +30,8 @@ class SshProbe:
         return [
             "ssh",
             # -n redirects stdin from /dev/null and, with a remote command,
-            # allocates no pty. A pty would write a utmp record and the
-            # watchdog would see itself as a logged-in user on every board.
+            # allocates no pty: a pty would list the watchdog among the users
+            # logged in to the board.
             "-n",
             "-o", "BatchMode=yes",
             "-o", f"ConnectTimeout={int(cfg.ssh_timeout)}",
@@ -81,15 +76,13 @@ def parse_output(board: Board, stdout: str) -> Observation:
         board=board,
         ok=True,
         uptime_s=uptime_s,
-        # Anything `who` printed is a login session.
-        in_use=len(lines) > 1,
         error=None,
     )
 
 
 def _failed(board: Board, error: str, internal: bool = False) -> Observation:
     return Observation(
-        board=board, ok=False, uptime_s=None, in_use=False, error=error,
+        board=board, ok=False, uptime_s=None, error=error,
         internal=internal,
     )
 

@@ -27,10 +27,6 @@ def test_defaults_apply_when_only_required_keys_are_given(tmp_path):
     assert cfg.probe_concurrency == 8
     assert cfg.poe_off_seconds == 30
     assert cfg.boot_grace == 300
-    assert cfg.max_uptime_hours == 8
-    assert cfg.uptime_jitter_minutes == 60
-    assert cfg.hard_cap_hours == 12
-    assert cfg.max_scheduled_cycles_per_sweep == 2
     assert cfg.cycle_concurrency == 2
     assert cfg.breaker_fraction == 0.5
     assert cfg.breaker_min_failures == 3
@@ -87,27 +83,27 @@ def test_the_config_is_immutable(tmp_path):
 
 
 def test_an_unknown_key_is_fatal(tmp_path):
-    """A typo must never load as the default. `max_uptime_hrs: 1` quietly
-    leaving max_uptime_hours at 8 is how a fleet gets cycled on a rule nobody
+    """A typo must never load as the default. `fail_treshold: 9` quietly
+    leaving fail_threshold at 2 is how a fleet gets cycled on a rule nobody
     wrote, and nothing downstream could ever detect it."""
-    with pytest.raises(ConfigError, match="max_uptime_hrs"):
+    with pytest.raises(ConfigError, match="fail_treshold"):
         load_config(write(tmp_path, """
             switches_config: /s
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
-            max_uptime_hrs: 1
+            fail_treshold: 9
         """))
 
 
 def test_the_unknown_key_error_lists_what_was_expected(tmp_path):
-    with pytest.raises(ConfigError, match="max_uptime_hours"):
+    with pytest.raises(ConfigError, match="fail_threshold"):
         load_config(write(tmp_path, """
             switches_config: /s
             pib_network: "10.21"
             ssh_key: /k
             known_hosts: /kh
-            max_uptime_hrs: 1
+            fail_treshold: 9
         """))
 
 
@@ -123,6 +119,22 @@ def test_every_unknown_key_is_named_not_just_the_first(tmp_path):
         """))
     assert "intervl" in str(exc.value)
     assert "zzz_bogus" in str(exc.value)
+
+
+@pytest.mark.parametrize("key", [
+    "max_uptime_hours", "uptime_jitter_minutes", "hard_cap_hours", "max_scheduled_cycles_per_sweep",
+])
+def test_a_key_of_the_removed_reset_is_fatal_and_says_why(tmp_path, key):
+    """A config written for the old service must not start the new one as if
+    the regular reset were still being done."""
+    with pytest.raises(ConfigError, match=f"{key}.*not a setting of this service any more.*default state"):
+        load_config(write(tmp_path, f"""
+            switches_config: /s
+            pib_network: "10.21"
+            ssh_key: /k
+            known_hosts: /kh
+            {key}: 1
+        """))
 
 
 def test_a_value_of_the_wrong_type_names_the_key(tmp_path):

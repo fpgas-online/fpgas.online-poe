@@ -8,7 +8,6 @@ matters because the failure mode of getting them wrong is rebooting a fleet.
 from __future__ import annotations
 
 import enum
-import zlib
 from dataclasses import dataclass
 from typing import AbstractSet, Iterable, MutableMapping
 
@@ -21,7 +20,6 @@ class Observation:
     board: Board
     ok: bool
     uptime_s: float | None
-    in_use: bool
     error: str | None
     # True when the probe itself raised rather than the board failing to
     # answer. Counts as a failure (it is evidence the watchdog is broken, so
@@ -41,35 +39,20 @@ class BoardState:
 
 class Reason(str, enum.Enum):
     UNREACHABLE = "unreachable"
-    UPTIME = "uptime"
 
 
 @dataclass(frozen=True)
 class Decision:
     cycles: tuple[tuple[Board, Reason], ...] = ()
-    deferred: tuple[tuple[Board, str], ...] = ()
     breaker_tripped: bool = False
     occupied: int = 0
     failed: int = 0
     internal_errors: int = 0
-    in_use: int = 0
     # Why this sweep counts as unhealthy, or None. The service exits after
     # cfg.unhealthy_exit_after consecutive unhealthy sweeps so that systemd
     # restarts it and, if the condition persists, gives up and marks the unit
     # failed -- which is the only state anything outside the journal can see.
     unhealthy: str | None = None
-
-
-def jitter_seconds(switch: int, port: int, jitter_minutes: float) -> float:
-    """A stable per-board offset added to the uptime threshold.
-
-    crc32, not hash(): Python salts string hashes per process, so hash() would
-    move every board's slot on each restart and defeat the staggering.
-    """
-    if jitter_minutes <= 0:
-        return 0.0
-    span = int(jitter_minutes * 60)
-    return float(zlib.crc32(f"{switch}:{port}".encode()) % span)
 
 
 def _in_boot_grace(state: BoardState, cfg: WatchdogConfig, now: float) -> bool:
@@ -196,7 +179,6 @@ def decide(
         "occupied": len(observations),
         "failed": len(failed),
         "internal_errors": sum(1 for o in observations if o.internal),
-        "in_use": sum(1 for o in observations if o.ok and o.in_use),
     }
 
     # Finding nothing is not the same as finding nothing wrong. Every switch
@@ -222,7 +204,6 @@ def decide(
         return Decision(**counts)
 
     cycles: list[tuple[Board, Reason]] = []
-    deferred: list[tuple[Board, str]] = []
 
     for obs in failed:
         state = states[obs.board]
@@ -238,37 +219,4 @@ def decide(
             continue
         cycles.append((obs.board, Reason.UNREACHABLE))
 
-    cycles.extend(_scheduled(observations, states, cfg, now, deferred))
-    return Decision(cycles=tuple(cycles), deferred=tuple(deferred), **counts)
-
-
-def _scheduled(
-    observations: list[Observation],
-    states: MutableMapping[Board, BoardState],
-    cfg: WatchdogConfig,
-    now: float,
-    deferred: list[tuple[Board, str]],
-) -> list[tuple[Board, Reason]]:
-    """Healthy boards that have been up too long, oldest first, capped."""
-    hard_cap = cfg.hard_cap_hours * 3600
-    candidates: list[tuple[float, Board]] = []
-    for obs in observations:
-        if not obs.ok or obs.uptime_s is None:
-            continue
-        if _in_boot_grace(states[obs.board], cfg, now):
-            continue
-        threshold = cfg.max_uptime_hours * 3600 + jitter_seconds(
-            obs.board.switch, obs.board.port, cfg.uptime_jitter_minutes
-        )
-        if obs.uptime_s < threshold:
-            continue
-        if obs.in_use and obs.uptime_s < hard_cap:
-            deferred.append(
-                (obs.board, f"in use, up {obs.uptime_s / 3600:.1f} h, cap {cfg.hard_cap_hours} h")
-            )
-            continue
-        candidates.append((obs.uptime_s, obs.board))
-
-    candidates.sort(key=lambda c: c[0], reverse=True)
-    chosen = candidates[: cfg.max_scheduled_cycles_per_sweep]
-    return [(board, Reason.UPTIME) for _, board in chosen]
+    return Decision(cycles=tuple(cycles), **counts)

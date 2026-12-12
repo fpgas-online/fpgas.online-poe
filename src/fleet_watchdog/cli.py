@@ -1,4 +1,4 @@
-"""fpgas-fleet-watchdog: sweep the switch ports and keep the fleet alive."""
+"""fpgas-fleet-watchdog: sweep the switch ports and restart the boards that do not work."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from .service import Watchdog
 
 
 def _stub_probe(board):
-    return Observation(board=board, ok=True, uptime_s=0.0, in_use=False, error=None)
+    return Observation(board=board, ok=True, uptime_s=0.0, error=None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -40,15 +40,6 @@ def main(argv: list[str] | None = None) -> int:
     probe = _stub_probe if args.probe_command == "true" else None
     wd = Watchdog(cfg, probe=probe)
     if args.once:
-        if args.dry_run:
-            # policy.decide() returns early on first_sweep, before building any
-            # cycle list, and a fresh Watchdog always starts first_sweep=True.
-            # Left alone, `--once --dry-run` could never report a proposed
-            # cycle, which is exactly what an operator is told to read before
-            # enabling the service (see the role README). Cycling nothing is
-            # safe by construction on a dry run, so pretend this is a steady
-            # -state sweep for the purposes of the report.
-            wd.first_sweep = False
         decision = wd.sweep(dry_run=args.dry_run)
         # A single sweep exits non-zero for the same reasons the daemon would
         # restart itself. Without this, `--once` reports success having found

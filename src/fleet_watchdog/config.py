@@ -32,10 +32,6 @@ _DEFAULTS: dict[str, object] = {
     "probe_concurrency": 8,
     "poe_off_seconds": 30.0,
     "boot_grace": 300.0,
-    "max_uptime_hours": 8.0,
-    "uptime_jitter_minutes": 60.0,
-    "hard_cap_hours": 12.0,
-    "max_scheduled_cycles_per_sweep": 2,
     "cycle_concurrency": 2,
     "breaker_fraction": 0.5,
     "breaker_min_failures": 3,
@@ -50,6 +46,14 @@ _DEFAULTS: dict[str, object] = {
 }
 
 _REQUIRED = ("switches_config", "pib_network", "ssh_key", "known_hosts")
+
+# Settings of the regular restart of boards that work, which this service no
+# longer does. Named so that a config still asking for it stops the service
+# with the reason instead of looking like a typo.
+_REMOVED = frozenset({
+    "max_uptime_hours", "uptime_jitter_minutes", "hard_cap_hours",
+    "max_scheduled_cycles_per_sweep",
+})
 
 _KNOWN = frozenset(_REQUIRED) | frozenset(_DEFAULTS) | {"exclude"}
 
@@ -66,10 +70,6 @@ class WatchdogConfig:
     probe_concurrency: int = 8
     poe_off_seconds: float = 30.0
     boot_grace: float = 300.0
-    max_uptime_hours: float = 8.0
-    uptime_jitter_minutes: float = 60.0
-    hard_cap_hours: float = 12.0
-    max_scheduled_cycles_per_sweep: int = 2
     cycle_concurrency: int = 2
     breaker_fraction: float = 0.5
     breaker_min_failures: int = 3
@@ -89,8 +89,16 @@ def load_config(path: str) -> WatchdogConfig:
         if key not in data:
             raise ConfigError(f"{path}: required key {key!r} is missing")
 
-    # A typo must not load as a default. `max_uptime_hrs: 1` silently leaving
-    # max_uptime_hours at 8 is how a fleet gets cycled on a rule nobody wrote.
+    removed = sorted(set(data) & _REMOVED)
+    if removed:
+        raise ConfigError(
+            f"{path}: {', '.join(repr(k) for k in removed)}: not a setting of "
+            f"this service any more. It restarts only boards that do not work; "
+            f"the regular reset to default state is not part of it. Remove the key(s)."
+        )
+
+    # A typo must not load as a default. `fail_treshold: 9` silently leaving
+    # fail_threshold at 2 is how a fleet gets cycled on a rule nobody wrote.
     unknown = sorted(set(data) - _KNOWN)
     if unknown:
         raise ConfigError(
