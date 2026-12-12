@@ -2,11 +2,11 @@
 
 from django.urls import path
 
-from snmp_switch.views import off_all, status, toggle, toggle_all
+from snmp_switch.views import link, power, status, toggle
 
 urlpatterns = [
     path('status', status),
     path('toggle', toggle),
-    path('toggle_all', toggle_all),
-    path('off_all', off_all),
+    path('power', power),
+    path('link', link),
 ]

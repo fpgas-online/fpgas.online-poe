@@ -1,124 +1,335 @@
-
+import functools
 import json
+import logging
 import time
+import unicodedata
+from datetime import datetime
 
 from asgiref.sync import async_to_sync
 
 # so we can send the browser a message when the power goes off and on:
 # tangle up this code with the django-connect web socket code :(
 from channels.layers import get_channel_layer
-from django.http import HttpResponse
+from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
+from netgear_switch.errors import NetgearSwitchError
 
-from snmp_switch.utils import mk_params, snmp_get_state, snmp_set_state
+from snmp_switch.policy import hold_after, port_policy, release_toggle_claim, seconds_until_toggle_allowed
+from snmp_switch.release import start_release
+from snmp_switch.switches import PoeConfigError, PoeNotABoardPort, PoeRequestError, open_port, requested_port
+from switch_setup.plan import hostname
+
+log = logging.getLogger(__name__)
+
+# Switching a port back on is tried this many times, this long apart, before
+# the view gives up and says the port may be off.
+ON_ATTEMPTS = 3
+ON_RETRY_SECONDS = 1
 
 
-def notify_dcws(port, gs, state):
+def not_a_board(ref):
+    return JsonResponse(
+        {'error': f'{ref} is not a board this site offers; nothing was sent to the switch'}, status=403)
 
-    # send message to browser via web socket
 
-    pi_name=f"pi{port}"
-    group = f"pistat_{pi_name}"
-    message_type="stat.message"
-    message_text=f"snmp: {gs} power {state}"
+def cross_site(request):
+    """Why `request` may not switch a port, or "" when it may. The views are csrf_exempt and the pages have no login,
+    so a page on another site could otherwise POST here from a visitor's browser and leave a board powered off. A
+    browser's own fetch from our pages sends JSON and Sec-Fetch-Site: same-origin; a direct call from a tool on the
+    host sends no Sec-Fetch-Site. A cross-site form or text/plain POST has neither JSON nor a same-origin fetch
+    site, so it is refused before anything is read."""
+    if request.content_type != "application/json":
+        return "expected Content-Type: application/json"
+    site = request.headers.get("Sec-Fetch-Site")
+    if site is not None and site != "same-origin":
+        return f"refused a {site} request: PoE is switched only from this site's own pages"
+    return ""
+
+
+def poe_view(fn=None, *, with_request=False):
+    """Decode the JSON body, work out the switch port it names, refuse a
+    port that cannot be a board's (a trunk, an uplink, a port outside the
+    switch's access ports), and ask the site whether that port is a board it
+    offers (snmp_switch.policy) before the view does anything. The ways that can go wrong are JSON errors, not a
+    bare 500: a bad request is a 400, a port the site does not offer a 403,
+    an unconfigured service a 503, a switch that will not answer a 502.
+
+    A cross-site request (cross_site) is refused first, with a 403, before
+    anything is read. Then the site's policy is looked up, so a project that
+    has none refuses every request, whatever it says.
+
+    A view is called as ``fn(ref)``. One that also needs the request (its
+    client address and user agent) and the decoded body (more fields than the
+    port) is declared ``@poe_view(with_request=True)`` and called as
+    ``fn(ref, request, body)``; the views declared plain are unchanged."""
+    if fn is None:
+        return functools.partial(poe_view, with_request=with_request)
+
+    @csrf_exempt
+    @require_POST
+    @functools.wraps(fn)
+    def wrapper(request):
+        refused = cross_site(request)
+        if refused:
+            return JsonResponse({'error': f'{refused}; nothing was sent to the switch'}, status=403)
+        try:
+            allowed = port_policy()
+            try:
+                body = json.loads(request.body)
+            except (ValueError, RecursionError):  # RecursionError: nested too deeply to read
+                raise PoeRequestError('expected a JSON body {"port": ..., "switch": ...}') from None
+            ref = requested_port(body)
+            if not allowed(request, ref.switch, ref.port):
+                return not_a_board(ref)
+            return fn(ref, request, body) if with_request else fn(ref)
+        except PoeNotABoardPort as e:
+            return not_a_board(e.args[0])
+        except PoeRequestError as e:
+            return JsonResponse({'error': str(e)}, status=400)
+        except PoeConfigError as e:
+            return JsonResponse({'error': str(e)}, status=503)
+        except NetgearSwitchError as e:
+            return JsonResponse({'error': f'switch: {e}'}, status=502)
+
+    return wrapper
+
+
+def board_group(ref):
+    """The channel group the board page of `ref`'s port listens on: pistat_<the Pi's hostname> (pi-sw2-p46) on the
+    per-port-VLAN switches, pistat_pi<port> on the legacy single switch, whose pages are named by port alone."""
+    if ref.switch is None:
+        return f"pistat_pi{ref.port}"
+    return f"pistat_{hostname(ref.switch, ref.port)}"
+
+
+def notify_dcws(ref, gs, state, what="power"):
+    """One "snmp: <gs> <what> <state>" line ("snmp: set power off", "snmp: set link disabled") in the status log of
+    the board page for `ref`."""
     channel_layer = get_channel_layer()
-    async_to_sync(channel_layer.group_send)( group, {"type": message_type, "message": message_text} )
+    async_to_sync(channel_layer.group_send)(
+        board_group(ref), {"type": "stat.message", "message": f"snmp: {gs} {what} {state}"})
 
 
-@csrf_exempt
-def status(request):
+def release_lease(ref, cause):
+    """Release the port's DHCP leases in the background (snmp_switch.release); per-port-VLAN switches only."""
+    if ref.switch is not None:
+        start_release(ref.switch, ref.port, cause)
+
+
+@poe_view
+def status(ref):
     # get_state (it's a getter yo.)
 
-    params = mk_params()
-
-    o = json.loads(request.body)
-    port = o['port']
-    params['port'] = port
-
-    d = async_to_sync(snmp_get_state)( **params )
-    d = {'state':d['state']}
-    notify_dcws(port,"get", d['state'])
-
-    response = HttpResponse(content_type="application/json")
-    json.dump(d, response)
-
-    return response
-
-@csrf_exempt
-def toggle(request):
-    # turn the port off and on again
-
-    o = json.loads(request.body)
-    port = o['port']
-
-    params = mk_params()
-    params['port'] = port
-
-    ret = {port:[]}
-
-    d = async_to_sync(snmp_set_state)(state='2',**params)
-    notify_dcws(port, "set", d['state'])
-    ret[port].append(d['state'])
-
-    time.sleep(.5)
-
-    d = async_to_sync(snmp_set_state)(state='1',**params)
-    notify_dcws(port, "set", d['state'])
-    ret[port].append(d['state'])
-
-    response = HttpResponse(content_type="application/json")
-    json.dump(ret, response, indent=2)
-
-    return response
+    # no status-log line: every viewer of the board would get one for each page load
+    return JsonResponse({'state': open_port(ref).state()})
 
 
-@csrf_exempt
-def toggle_all(request):
+@poe_view
+def toggle(ref):
+    # turn the port off and on again; a cycle ends on, so it holds the port as a switch on does
 
-    params = mk_params()
+    wait = seconds_until_toggle_allowed(ref, leaves_on=True)
+    if wait:
+        response = JsonResponse(
+            {'error': f'{ref} was switched a moment ago; try again in {wait} seconds. '
+                      f'Nothing was sent to the switch'},
+            status=429)
+        response['Retry-After'] = str(wait)
+        return response
 
-    ret = { port:[] for port in range(48) }
+    poe = open_port(ref)
+    port = str(ref.port)
 
-    # all off:
-    for port in range(1,48):
-        params['port'] = str(port)
-        d = snmp_set_state( state='2', **params )
-        notify_dcws(port, "get", d['state'])
-        ret[port].append(d['state'])
+    # Off. If the switch did not take it, the port is most likely still on,
+    # but that is not known: either way the "on" below is still sent.
+    try:
+        off = poe.set(False)
+    except Exception as e:
+        log.exception("%s: switching off failed", ref)
+        off, off_error = None, e
+    else:
+        off_error = None
+        notify_dcws(ref, "set", off)
+        time.sleep(.5)
 
-    time.sleep(1)
+    # On, and not left at one try: a port this view switched off must not
+    # stay off because one answer from the switch went missing.
+    on, on_error = None, None
+    for attempt in range(ON_ATTEMPTS):
+        if attempt:
+            time.sleep(ON_RETRY_SECONDS)
+        try:
+            on = poe.set(True)
+        except Exception as e:
+            log.exception("%s: switching on failed (try %d of %d)", ref, attempt + 1, ON_ATTEMPTS)
+            on, on_error = None, e
+        else:
+            on_error = None if on != "off" else RuntimeError("the switch still reports the port off")
+        if on_error is None:
+            break
 
-    # all on:
-    for port in range(1,48):
-        params['port'] = str(port)
-        d = snmp_set_state( state='1', **params )
-        notify_dcws(port, "set", d['state'])
-        ret['was'][port] = d['state']
+    if off_error is None and off == "off":
+        # the switch confirmed the port off, so the board lost power (whether or not "on" is confirmed below): its
+        # lease goes, and it takes the address afresh as it boots
+        release_lease(ref, "power-cycle")
 
-    response = HttpResponse(content_type="application/json")
-    json.dump(ret, response, indent=2)
+    if on_error is not None:
+        # no power cycle to protect, and someone has to be able to switch
+        # the port back on: the next Reset must not be told to wait
+        release_toggle_claim(ref)
+        return JsonResponse(
+            {'error': f'switch: {ref} was switched off and the switch did not confirm switching it '
+                      f'back on ({on_error}). The port may be off: press Reset again, it can be '
+                      f'tried again at once'},
+            status=502)
+    notify_dcws(ref, "set", on)
+    if off_error is not None:
+        release_toggle_claim(ref)
+        return JsonResponse(
+            {'error': f'switch: {ref} could not be switched off ({off_error}), so it was not '
+                      f'power-cycled; the port is on. Reset can be pressed again at once'},
+            status=502)
 
-    return response
-
-@csrf_exempt
-def off_all(request):
-
-    # 2=off
-    # params['state']=2
-
-    params = mk_params()
-    ret = { port:[] for port in range(48) }
-
-    # all off:
-    for port in range(1,48):
-        params['port'] = str(port)
-        d = snmp_set_state( state='2', **params )
-        notify_dcws(port, "set", d['state'])
-        ret[port].append(d['state'])
-
-    response = HttpResponse(content_type="application/json")
-    json.dump(ret, response, indent=2)
-
-    return response
+    return JsonResponse({port: [off, on]})
 
 
+# The most characters of a client's user agent or address that are logged.
+MAX_UA = 200
+MAX_ADDRESS = 64
+
+
+def _printable(text, limit):
+    """`text` with control characters (and line or paragraph separators)
+    removed, cut to `limit` characters: what a client sends is logged, so it
+    must not be able to start a line of its own."""
+    clean = ''.join(c for c in text if unicodedata.category(c) not in ('Cc', 'Cf', 'Zl', 'Zp'))
+    return clean[:limit]
+
+
+def client_address(request):
+    """The address the request came from, for the log.
+
+    The site's nginx (``include proxy_params``, the Debian file) sets
+    ``X-Real-IP`` to the connecting peer ($remote_addr), overwriting any such
+    header the client sent, and ``X-Forwarded-For`` to the client's own header
+    *plus* the peer ($proxy_add_x_forwarded_for): so the first entry of
+    X-Forwarded-For is whatever the client chose to write, and cannot be
+    trusted. The gunicorn socket is a unix socket, so only nginx can set
+    these. X-Real-IP is used; REMOTE_ADDR (which is no address at all behind a
+    unix socket) is the fallback for a request that did not come through
+    nginx, such as the test client."""
+    address = request.META.get('HTTP_X_REAL_IP') or request.META.get('REMOTE_ADDR') or ''
+    return _printable(address.strip(), MAX_ADDRESS) or '-'
+
+
+def client_agent(request):
+    return _printable(request.META.get('HTTP_USER_AGENT', ''), MAX_UA) or '-'
+
+
+def confirmed_at():
+    """Now, as ISO 8601 with the offset: the `at` of a power or link answer, taken once the switch has been written
+    and read back. A dashboard reading (SwitchView.read_at, stamped when the read starts) that started after it shows
+    the change, so the page keeps what the switch confirmed until such a reading arrives (fpgas.online-site's
+    power-button.js; the hold wart of round 5b)."""
+    return datetime.now().astimezone().isoformat()
+
+
+def log_power(ref, on, request, result):
+    """The one INFO line for a power request: there is no login, so who is
+    the client address and what it said it was."""
+    log.info("poe %s switch=%s port=%s from=%s ua=%s result=%s",
+             'on' if on else 'off', ref.switch if ref.switch is not None else '-', ref.port,
+             client_address(request), client_agent(request), result)
+
+
+@poe_view(with_request=True)
+def power(ref, request, body):
+    # switch the port on or off (not a cycle), sharing toggle's per-port
+    # claim: the dashboard's PoE switch. The answer says how long the port is
+    # now held (`next_in`, seconds), so the page can count it down.
+    on = body.get('on')
+    if not isinstance(on, bool):
+        raise PoeRequestError("'on' must be true or false")
+
+    hold = hold_after(on)
+    wait = seconds_until_toggle_allowed(ref, leaves_on=on)
+    if wait:
+        log_power(ref, on, request, f'rate-limited {wait}s')
+        response = JsonResponse(
+            {'error': f'{ref} was switched a moment ago; try again in {wait} seconds. '
+                      f'Nothing was sent to the switch'},
+            status=429)
+        response['Retry-After'] = str(wait)
+        return response
+
+    try:
+        state = open_port(ref).set(on)
+    except Exception as e:
+        # nothing is known to have happened: someone may try again at once
+        release_toggle_claim(ref)
+        log_power(ref, on, request, f'error {type(e).__name__}')
+        if isinstance(e, (NetgearSwitchError, PoeConfigError, PoeRequestError)):
+            raise  # poe_view answers these (502, 503, 400)
+        log.exception("%s: switching %s failed", ref, "on" if on else "off")
+        return JsonResponse({'error': f'switch: the write failed ({type(e).__name__}); try again'}, status=502)
+    log_power(ref, on, request, state)
+    notify_dcws(ref, "set", state)
+    if not on and state == "off":
+        release_lease(ref, "power-off")
+    if state != ("on" if on else "off"):
+        # the switch did not take it: the port is as it was, so it is not held, and can be tried again at once
+        release_toggle_claim(ref)
+        hold = 0
+    return JsonResponse({'state': state, 'next_in': hold, 'at': confirmed_at()})
+
+
+def log_link(ref, enabled, request, result):
+    """The one INFO line for a link request, as log_power's."""
+    log.info("link %s switch=%s port=%s from=%s ua=%s result=%s",
+             'enable' if enabled else 'disable', ref.switch if ref.switch is not None else '-', ref.port,
+             client_address(request), client_agent(request), result)
+
+
+@poe_view(with_request=True)
+def link(ref, request, body):
+    # enable or disable the port at the switch (IF-MIB ifAdminStatus): the dashboard's link badge (Tim, 17 Oct 2026:
+    # "Clicking the badge should turn the link on / off"). The same guards as power (an access port only, the site's
+    # policy, same-origin JSON) and the same holds, kept apart from the power's.
+    enabled = body.get('enabled')
+    if not isinstance(enabled, bool):
+        raise PoeRequestError("'enabled' must be true or false")
+
+    hold = hold_after(enabled)
+    wait = seconds_until_toggle_allowed(ref, leaves_on=enabled, kind="link")
+    if wait:
+        log_link(ref, enabled, request, f'rate-limited {wait}s')
+        response = JsonResponse(
+            {'error': f'the link of {ref} was switched a moment ago; try again in {wait} seconds. '
+                      f'Nothing was sent to the switch'},
+            status=429)
+        response['Retry-After'] = str(wait)
+        return response
+
+    try:
+        state = open_port(ref).set_link(enabled)
+    except Exception as e:
+        # the switch did not take it (the library reads it back), or did not answer: someone may try again at once
+        release_toggle_claim(ref, kind="link")
+        log_link(ref, enabled, request, f'error {type(e).__name__}')
+        if isinstance(e, (NetgearSwitchError, PoeConfigError, PoeRequestError)):
+            raise  # poe_view answers these (502, 503, 400)
+        log.exception("%s: %s the link failed", ref, "enabling" if enabled else "disabling")
+        return JsonResponse({'error': f'switch: the write failed ({type(e).__name__}); try again'}, status=502)
+    if state is None:
+        # the switch no longer lists the port: nothing is known of its state, so say so rather than answer null
+        release_toggle_claim(ref, kind="link")
+        log_link(ref, enabled, request, 'error port-not-listed')
+        return JsonResponse({'error': f'switch: {ref} is not listed by the switch after the write; '
+                                      f'its link state is not known'}, status=502)
+    log_link(ref, enabled, request, state)
+    notify_dcws(ref, "set", state, what="link")
+    if state != ("enabled" if enabled else "disabled"):
+        release_toggle_claim(ref, kind="link")
+        hold = 0
+    return JsonResponse({'link': state, 'next_in': hold, 'at': confirmed_at()})

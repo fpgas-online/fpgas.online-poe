@@ -37,6 +37,20 @@ wheels = [
 ]
 
 [[package]]
+name = "channels"
+version = "4.3.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "asgiref" },
+    { name = "django", version = "5.2.12", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "django", version = "6.0.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/74/92/b18d4bb54d14986a8b35215a1c9e6a7f9f4d57ca63ac9aee8290ebb4957d/channels-4.3.2.tar.gz", hash = "sha256:f2bb6bfb73ad7fb4705041d07613c7b4e69528f01ef8cb9fb6c21d9295f15667", size = 27023, upload-time = "2025-11-20T15:13:05.102Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/16/34/c32915288b7ef482377b6adc401192f98c6a99b3a145423d3b8aed807898/channels-4.3.2-py3-none-any.whl", hash = "sha256:fef47e9055a603900cf16cef85f050d522d9ac4b3daccf24835bd9580705c176", size = 31313, upload-time = "2025-11-20T15:13:02.357Z" },
+]
+
+[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -94,9 +108,9 @@ resolution-markers = [
     "python_full_version < '3.12'",
 ]
 dependencies = [
-    { name = "asgiref", marker = "python_full_version < '3.12'" },
-    { name = "sqlparse", marker = "python_full_version < '3.12'" },
-    { name = "tzdata", marker = "python_full_version < '3.12' and sys_platform == 'win32'" },
+    { name = "asgiref" },
+    { name = "sqlparse" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/bd/55/b9445fc0695b03746f355c05b2eecc54c34e05198c686f4fc4406b722b52/django-5.2.12.tar.gz", hash = "sha256:6b809af7165c73eff5ce1c87fdae75d4da6520d6667f86401ecf55b681eb1eeb", size = 10860574, upload-time = "2026-03-03T13:56:05.509Z" }
 wheels = [
@@ -111,9 +125,9 @@ resolution-markers = [
     "python_full_version >= '3.12'",
 ]
 dependencies = [
-    { name = "asgiref", marker = "python_full_version >= '3.12'" },
-    { name = "sqlparse", marker = "python_full_version >= '3.12'" },
-    { name = "tzdata", marker = "python_full_version >= '3.12' and sys_platform == 'win32'" },
+    { name = "asgiref" },
+    { name = "sqlparse" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/80/e1/894115c6bd70e2c8b66b0c40a3c367d83a5a48c034a4d904d31b62f7c53a/django-6.0.3.tar.gz", hash = "sha256:90be765ee756af8a6cbd6693e56452404b5ad15294f4d5e40c0a55a0f4870fe1", size = 10872701, upload-time = "2026-03-03T13:55:15.026Z" }
 wheels = [
@@ -125,8 +139,10 @@ name = "fpgas-online-poe"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "channels" },
     { name = "django", version = "5.2.12", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "django", version = "6.0.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "paho-mqtt" },
     { name = "pysnmp" },
     { name = "python-netgear-switch-library" },
     { name = "pyyaml" },
@@ -139,9 +155,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "channels", specifier = ">=4.3.2" },
     { name = "django" },
+    { name = "paho-mqtt", specifier = ">=2" },
     { name = "pysnmp" },
-    { name = "python-netgear-switch-library" },
+    { name = "python-netgear-switch-library", specifier = ">=0.1.post29" },
     { name = "pyyaml" },
 ]
 provides-extras = ["cli"]
@@ -165,6 +183,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/7d/fa/3944b40b07da9ce895c0e6303a5ab7d53da063554f534556b134a54d6093/packaging-26.3.tar.gz", hash = "sha256:94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79", size = 313412, upload-time = "2026-08-04T18:15:28.737Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/63/34/ba1c580383c9eada3711951fef0795c80b829a078d72188184bcab9dd527/packaging-26.3-py3-none-any.whl", hash = "sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c", size = 129956, upload-time = "2026-08-04T18:15:27.159Z" },
+]
+
+[[package]]
+name = "paho-mqtt"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/39/15/0a6214e76d4d32e7f663b109cf71fb22561c2be0f701d67f93950cd40542/paho_mqtt-2.1.0.tar.gz", hash = "sha256:12d6e7511d4137555a3f6ea167ae846af2c7357b10bc6fa4f7c3968fc1723834", size = 148848, upload-time = "2024-04-29T19:52:55.591Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c4/cb/00451c3cf31790287768bb12c6bec834f5d292eaf3022afc88e14b8afc94/paho_mqtt-2.1.0-py3-none-any.whl", hash = "sha256:6db9ba9b34ed5bc6b6e3812718c7e06e2fd7444540df2455d2c51bd58808feee", size = 67219, upload-time = "2024-04-29T19:52:48.345Z" },
 ]
 
 [[package]]
@@ -233,14 +260,14 @@ wheels = [
 
 [[package]]
 name = "python-netgear-switch-library"
-version = "0.0.post405"
+version = "0.1.post29"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/eb/51/1c4d6df0b80d9dd71ab2cd05f98ffeedc2d84c778ee079996f13033deae4/python_netgear_switch_library-0.0.post405.tar.gz", hash = "sha256:8177c3944b12542c208ebefd10c42197c123c687bb9dc2f270a9c5cfa349170c", size = 1972858, upload-time = "2026-08-13T02:40:52.122Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a4/fe/6d7be21aa4d3fde43bfa43b72dbcb6b474bf8ed920980fef5abc407825be/python_netgear_switch_library-0.1.post29.tar.gz", hash = "sha256:7082598a3435f34e9ba2647a0c7d70c3a2c157beaa23c434d9fa01c6dee5744a", size = 1974548, upload-time = "2026-10-17T07:13:39.112Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f5/f4/afa331fb618ec3df66cb0218567360016e7b394e56b854c5105177c4b8e7/python_netgear_switch_library-0.0.post405-py3-none-any.whl", hash = "sha256:5cc013fdf39efd32f98676e0a943830812b2ebcd9ade18b72ae6cfc2cebb4b05", size = 503846, upload-time = "2026-08-13T02:40:50.073Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/70/adc423ceb866707b683664987ae7349ec39b04479099aa74320204518b46/python_netgear_switch_library-0.1.post29-py3-none-any.whl", hash = "sha256:093f5d2828f1e89440db262ac7d2825a05c5e7eecaf0e8178f2628a534718479", size = 505370, upload-time = "2026-10-17T07:13:37.164Z" },
 ]
 
 [[package]]
