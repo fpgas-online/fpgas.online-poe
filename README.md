@@ -128,8 +128,20 @@ of the per-port-VLAN switches (`snmp_switch/poller.py`):
   and dnsmasq's lease file (only each lease's address and expiry) (`snmp_switch/gateway.py`). A lease that runs
   longer than the current lease time was granted under an earlier one, so it counts as granted before the port
   went down.
-- It runs `Type=notify` with a watchdog: one `WATCHDOG=1` per complete poll and before each release, and a
-  summary line in the journal every 300 polls. It connects to the broker in the background and keeps reconnecting.
+- It runs `Type=notify` with a watchdog: one `WATCHDOG=1` per finished poll and before each release, and a
+  summary line in the journal every 300 polls. A poll that read no switch at all still counts as finished, so the
+  watchdog does not show a switch outage or a broker outage; the journal does (next two points). It connects to the
+  broker in the background and keeps reconnecting.
+- A switch that does not give a complete reading is logged when it starts, again every 5 minutes
+  (`OUTAGE_LOG_SECONDS`) with how long it has lasted and the reason (the exception type, and its text only for the
+  poller's own `PollError`: a library's text can carry the command line, and with it the SNMP community), and once
+  with its length when it answers again. When no switch was read in a poll, the same rhythm is logged as an error.
+- The MQTT link logs connect, failed connect and disconnect with the reason, and the same 5-minute rhythm while the
+  broker is away. A record published while it is away is logged as queued with the number waiting (they wait in
+  paho's memory and are lost if the service restarts), not as sent.
+- A change is stored as reported only after its publish returned: if `publish` raises, the next poll reports it
+  again (and the changes before it are not repeated). A restart forgets everything: its first reading of each
+  switch is a baseline, so a change that was not published before the restart is not reported.
 - A change is a port's reading differing from its last known one: a reading that is neither up nor down leaves the
   known state. After a switch reboot, or when the poller starts, the first reading is a baseline and reports nothing.
 
