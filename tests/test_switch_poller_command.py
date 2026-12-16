@@ -95,6 +95,9 @@ def test_the_command_connects_with_the_login_and_a_refused_login_ends_the_proces
         call_command("switch_poller")
     client, = made
     assert client._username == LOGIN["username"].encode() and client._password == LOGIN["password"].encode()
+    # the link's own callbacks, so a later on_connect cannot have replaced its connect state and outage logging
+    assert all(isinstance(getattr(client, name).__self__, switch_poller.Broker)
+               for name in ("on_connect", "on_connect_fail", "on_disconnect", "on_publish"))
     client.on_connect(client, None, mqtt.ConnectFlags(False), ReasonCode(PacketTypes.CONNACK, identifier=0), None)
     assert stopped == []
     client.on_connect(client, None, mqtt.ConnectFlags(False), ReasonCode(PacketTypes.CONNACK, identifier=135), None)
