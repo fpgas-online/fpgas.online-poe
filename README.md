@@ -139,14 +139,14 @@ of the per-port-VLAN switches (`snmp_switch/poller.py`):
   longer than the current lease time was granted under an earlier one, so it counts as granted before the port
   went down.
 - It runs `Type=notify` with a watchdog: one `WATCHDOG=1` per complete poll and before each release, and a
-  summary line in the journal every 300 polls. It connects to the broker in the background and keeps reconnecting.
+  summary line in the journal every 300 polls. It connects to the broker in the background, logged in, and keeps reconnecting.
 - A change is a port's reading differing from its last known one: a reading that is neither up nor down leaves the
   known state. After a switch reboot, or when the poller starts, the first reading is a baseline and reports nothing.
 
 | Django setting | Purpose |
 |----------------|---------|
 | `SWITCH_POLLER_SITE` | The site's name in the MQTT topic (`welland`). Required. |
-| `FLEET_MQTT` | `{"host": ..., "port": ...}`: the broker. Required. |
+| `FLEET_MQTT` | `{"host": ..., "port": ..., "username": ..., "password": ...}`: the broker, and the gateway services' login on it, written by fpgas.online-infra. Required: the broker drops an anonymous client's port records, so without the login the poller does not start, and a refused login ends it. |
 | `SWITCH_POLL_SECONDS` | The poll period. Optional, default 2. |
 | `SNMP_SWITCH_LEASE_RELEASE` | Whether releases run. Optional, default off. |
 
