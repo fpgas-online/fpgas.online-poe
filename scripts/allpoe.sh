@@ -6,6 +6,7 @@
 sleep_time=${2:-1}
 
 source /etc/environment.export
+: "${pi_ports:?is not set by /etc/environment.export: no port to switch}"
 
 for p in ${pi_ports}
 do

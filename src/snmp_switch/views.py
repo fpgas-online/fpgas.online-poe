@@ -1,3 +1,4 @@
+import asyncio
 import functools
 import json
 import logging
@@ -17,7 +18,14 @@ from netgear_switch.errors import NetgearSwitchError
 
 from snmp_switch.policy import hold_after, port_policy, release_toggle_claim, seconds_until_toggle_allowed
 from snmp_switch.release import start_release
-from snmp_switch.switches import PoeConfigError, PoeNotABoardPort, PoeRequestError, open_port, requested_port
+from snmp_switch.switches import (
+    PoeConfigError,
+    PoeNotABoardPort,
+    PoeRequestError,
+    PoeSwitchError,
+    open_port,
+    requested_port,
+)
 from switch_setup.plan import hostname
 
 log = logging.getLogger(__name__)
@@ -26,6 +34,14 @@ log = logging.getLogger(__name__)
 # the view gives up and says the port may be off.
 ON_ATTEMPTS = 3
 ON_RETRY_SECONDS = 1
+
+# The longest a line for a board page may take. Telling the page is not part of the switch's work: it is bounded so
+# that a channel layer that does not answer cannot hold up an answer, a claim or a lease.
+BOARD_PAGE_SECONDS = 2
+
+
+# What a visitor is told when the switch library failed: its own text can carry the switch's management address.
+SWITCH_FAILED = 'switch: the switch did not answer, or refused the request; the detail is in the site\'s log'
 
 
 def not_a_board(ref):
@@ -89,8 +105,12 @@ def poe_view(fn=None, *, with_request=False):
             return JsonResponse({'error': str(e)}, status=400)
         except PoeConfigError as e:
             return JsonResponse({'error': str(e)}, status=503)
-        except NetgearSwitchError as e:
-            return JsonResponse({'error': f'switch: {e}'}, status=502)
+        except PoeSwitchError as e:
+            log.exception("the switch could not do what was asked")  # the cause is the exception's chain
+            return JsonResponse({'error': str(e)}, status=502)
+        except NetgearSwitchError:
+            log.exception("the switch library failed")  # its text can name the switch's address: not for a visitor
+            return JsonResponse({'error': SWITCH_FAILED}, status=502)
 
     return wrapper
 
@@ -110,9 +130,18 @@ def notify_dcws(ref, gs, state, what="power"):
 
 
 def tell_board_page(ref, line):
-    """One line in the status log of the board page for `ref`."""
-    channel_layer = get_channel_layer()
-    async_to_sync(channel_layer.group_send)(board_group(ref), {"type": "stat.message", "message": line})
+    """One line in the status log of the board page for `ref`. A line that cannot be sent (no channel layer, one that
+    fails or does not answer in BOARD_PAGE_SECONDS) is logged and changes nothing else: callers send these once the
+    switch is done."""
+    async def send():
+        await asyncio.wait_for(
+            get_channel_layer().group_send(board_group(ref), {"type": "stat.message", "message": line}),
+            BOARD_PAGE_SECONDS)
+
+    try:
+        async_to_sync(send)()
+    except Exception:
+        log.exception("%s: the board page could not be told %r", ref, line)
 
 
 def release_lease(ref, cause):
@@ -126,7 +155,13 @@ def status(ref):
     # get_state (it's a getter yo.)
 
     # no status-log line: every viewer of the board would get one for each page load
-    return JsonResponse({'state': open_port(ref).state()})
+    try:
+        return JsonResponse({'state': open_port(ref).state()})
+    except (NetgearSwitchError, PoeConfigError, PoeSwitchError):
+        raise  # poe_view answers these
+    except Exception:
+        log.exception("%s: reading the state failed", ref)
+        return JsonResponse({'error': f'switch: {ref} could not be read; its power state is not known'}, status=502)
 
 
 class CycleHeld(Exception):
@@ -172,61 +207,73 @@ def toggle(ref):
 def _cycle(ref, why=""):
     # turn the port off and on again; a cycle ends on, so it holds the port as a switch on does
 
+    poe = open_port(ref)  # the configuration is complete before anything is claimed (PoeConfigError)
     wait = seconds_until_toggle_allowed(ref, leaves_on=True)
     if wait:
         raise CycleHeld(ref, wait)
 
-    poe = open_port(ref)
-    if why:
-        tell_board_page(ref, f"snmp: power cycle: {why}")
+    # Nothing but the switch may come between the off and the on tries: the board page is told at the end.
+    lines = [f"snmp: power cycle: {why}"] if why else []
 
     # Off. If the switch did not take it, the port is most likely still on,
     # but that is not known: either way the "on" below is still sent.
     try:
         off = poe.set(False)
-    except Exception as e:
+    except Exception:
         log.exception("%s: switching off failed", ref)
-        off, off_error = None, e
+        off, off_failed = None, True
     else:
-        off_error = None
-        notify_dcws(ref, "set", off)
+        off_failed = False
+        lines.append(f"snmp: set power {off}")
         time.sleep(.5)
+    off_taken = not off_failed and off == "off"
 
     # On, and not left at one try: a port this view switched off must not
     # stay off because one answer from the switch went missing.
-    on, on_error = None, None
+    on, on_failed = None, True
     for attempt in range(ON_ATTEMPTS):
         if attempt:
             time.sleep(ON_RETRY_SECONDS)
         try:
             on = poe.set(True)
-        except Exception as e:
+        except Exception:
             log.exception("%s: switching on failed (try %d of %d)", ref, attempt + 1, ON_ATTEMPTS)
-            on, on_error = None, e
+            on = None
         else:
-            on_error = None if on != "off" else RuntimeError("the switch still reports the port off")
-        if on_error is None:
+            on_failed = on != "on"  # None (a port the switch does not list) is not on
+            if on_failed:
+                log.error("%s: the switch answered %r to switching on (try %d of %d)", ref, on, attempt + 1,
+                          ON_ATTEMPTS)
+        if not on_failed:
             break
 
-    if off_error is None and off == "off":
-        # the switch confirmed the port off, so the board lost power (whether or not "on" is confirmed below): its
-        # lease goes, and it takes the address afresh as it boots
-        release_lease(ref, "power-cycle")
+    try:
+        if off_taken:
+            # the switch confirmed the port off, so the board lost power (whether or not "on" is confirmed below): its
+            # lease goes, and it takes the address afresh as it boots
+            release_lease(ref, "power-cycle")
 
-    if on_error is not None:
-        # no power cycle to protect, and someone has to be able to switch
-        # the port back on: the next Reset must not be told to wait
-        release_toggle_claim(ref)
-        raise CycleFailed(
-            f'switch: {ref} was switched off and the switch did not confirm switching it '
-            f'back on ({on_error}). The port may be off: press Reset again, it can be '
-            f'tried again at once')
-    notify_dcws(ref, "set", on)
-    if off_error is not None:
-        release_toggle_claim(ref)
-        raise CycleFailed(
-            f'switch: {ref} could not be switched off ({off_error}), so it was not '
-            f'power-cycled; the port is on. Reset can be pressed again at once')
+        if on_failed:
+            # no power cycle to protect, and someone has to be able to switch
+            # the port back on: the next Reset must not be told to wait
+            release_toggle_claim(ref)
+            raise CycleFailed(
+                f'switch: {ref} was switched off and the switch did not confirm switching it back on. '
+                f'The port may be off: press Reset again, it can be tried again at once' if off_taken else
+                f'switch: the switch confirmed neither switching {ref} off nor switching it back on, so its '
+                f'power state is not known. The port may be off: press Reset again, it can be tried again at once')
+        lines.append(f"snmp: set power {on}")
+        if not off_taken:
+            release_toggle_claim(ref)
+            raise CycleFailed(
+                # an off without an answer may have been carried out all the same
+                (f'switch: the switch did not confirm switching {ref} off: the board may or may not have restarted'
+                 if off_failed else
+                 f'switch: the switch did not switch {ref} off, so nothing was reset') +
+                '; the port is on. Reset can be pressed again at once')
+    finally:
+        for line in lines:
+            tell_board_page(ref, line)
 
     return [off, on]
 
@@ -290,6 +337,7 @@ def power(ref, request, body):
         raise PoeRequestError("'on' must be true or false")
 
     hold = hold_after(on)
+    poe = open_port(ref)  # the configuration is complete before anything is claimed (PoeConfigError)
     wait = seconds_until_toggle_allowed(ref, leaves_on=on)
     if wait:
         log_power(ref, on, request, f'rate-limited {wait}s')
@@ -301,23 +349,23 @@ def power(ref, request, body):
         return response
 
     try:
-        state = open_port(ref).set(on)
+        state = poe.set(on)
     except Exception as e:
         # nothing is known to have happened: someone may try again at once
         release_toggle_claim(ref)
         log_power(ref, on, request, f'error {type(e).__name__}')
-        if isinstance(e, (NetgearSwitchError, PoeConfigError, PoeRequestError)):
+        if isinstance(e, (NetgearSwitchError, PoeSwitchError, PoeConfigError, PoeRequestError)):
             raise  # poe_view answers these (502, 503, 400)
         log.exception("%s: switching %s failed", ref, "on" if on else "off")
         return JsonResponse({'error': f'switch: the write failed ({type(e).__name__}); try again'}, status=502)
     log_power(ref, on, request, state)
-    notify_dcws(ref, "set", state)
     if not on and state == "off":
         release_lease(ref, "power-off")
     if state != ("on" if on else "off"):
         # the switch did not take it: the port is as it was, so it is not held, and can be tried again at once
         release_toggle_claim(ref)
         hold = 0
+    notify_dcws(ref, "set", state)  # last: the switch's work, the lease and the claim are done
     return JsonResponse({'state': state, 'next_in': hold, 'at': confirmed_at()})
 
 
@@ -338,6 +386,7 @@ def link(ref, request, body):
         raise PoeRequestError("'enabled' must be true or false")
 
     hold = hold_after(enabled)
+    poe = open_port(ref)  # the configuration is complete before anything is claimed (PoeConfigError)
     wait = seconds_until_toggle_allowed(ref, leaves_on=enabled, kind="link")
     if wait:
         log_link(ref, enabled, request, f'rate-limited {wait}s')
@@ -349,12 +398,12 @@ def link(ref, request, body):
         return response
 
     try:
-        state = open_port(ref).set_link(enabled)
+        state = poe.set_link(enabled)
     except Exception as e:
         # the switch did not take it (the library reads it back), or did not answer: someone may try again at once
         release_toggle_claim(ref, kind="link")
         log_link(ref, enabled, request, f'error {type(e).__name__}')
-        if isinstance(e, (NetgearSwitchError, PoeConfigError, PoeRequestError)):
+        if isinstance(e, (NetgearSwitchError, PoeSwitchError, PoeConfigError, PoeRequestError)):
             raise  # poe_view answers these (502, 503, 400)
         log.exception("%s: %s the link failed", ref, "enabling" if enabled else "disabling")
         return JsonResponse({'error': f'switch: the write failed ({type(e).__name__}); try again'}, status=502)
@@ -365,8 +414,8 @@ def link(ref, request, body):
         return JsonResponse({'error': f'switch: {ref} is not listed by the switch after the write; '
                                       f'its link state is not known'}, status=502)
     log_link(ref, enabled, request, state)
-    notify_dcws(ref, "set", state, what="link")
     if state != ("enabled" if enabled else "disabled"):
         release_toggle_claim(ref, kind="link")
         hold = 0
+    notify_dcws(ref, "set", state, what="link")  # last: the switch's work and the claim are done
     return JsonResponse({'link': state, 'next_in': hold, 'at': confirmed_at()})

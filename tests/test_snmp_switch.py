@@ -22,8 +22,9 @@ from django.core.cache import caches
 from django.test import Client, override_settings
 from netgear_switch.errors import NetgearSwitchError
 from netgear_switch.virtual.server import VirtualSwitch
+from pysnmp.hlapi import v3arch
 
-from snmp_switch import switches, views
+from snmp_switch import switches, utils, views
 from snmp_switch.switches import PortRef
 from switch_setup.plan import SwitchSpec
 from tests import policy
@@ -405,7 +406,7 @@ def test_when_off_fails_on_is_still_sent_and_reset_can_be_pressed_again(flaky_on
     flaky_on["off"] = 1
     r = post("/toggle", {"port": "9"})
     assert r.status_code == 502
-    assert "could not be switched off" in r.json()["error"] and "the port is on" in r.json()["error"]
+    assert "may or may not have restarted" in r.json()["error"] and "the port is on" in r.json()["error"]
     assert legacy_switch == [("set", "9", "2"), ("set", "9", "1")]
     assert post("/toggle", {"port": "9"}).status_code == 200
 
@@ -926,8 +927,10 @@ class ScriptedPort:
 
     def __init__(self, answers):
         self.answers = list(answers)
+        self.sent = []  # the `on` of every set(), in order
 
     def set(self, on):
+        self.sent.append(on)
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -939,14 +942,59 @@ def scripted(switch_2_untouchable, monkeypatch, no_release):
     monkeypatch.setattr(views.time, "sleep", lambda seconds: None)
 
     def use(*answers):
-        monkeypatch.setattr(views, "open_port", lambda ref: ScriptedPort(answers))
+        port = ScriptedPort(answers)
+        monkeypatch.setattr(views, "open_port", lambda ref: port)
+        return port
     return use
 
 
-def test_a_reset_whose_off_the_switch_did_not_take_releases_nothing(scripted, no_release):
-    scripted("on", "on")  # the switch answers "on" to the off
-    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 200
+def test_a_reset_whose_off_the_switch_did_not_take_is_a_502_that_resets_nothing(scripted, no_release):
+    port = scripted("on", "on")  # the switch answers "on" to the off
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert r.status_code == 502
+    assert "did not switch" in r.json()["error"] and "nothing was reset" in r.json()["error"]
+    assert port.sent == [False, True]  # the on is still sent
     assert no_release == []
+    assert caches["poe-rate-limit"]._cache == {}  # the claim was released
+    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 502  # not a 429
+
+
+def test_a_reset_whose_on_reads_back_as_nothing_is_not_a_success(scripted, no_release):
+    scripted("off", *[None] * views.ON_ATTEMPTS)
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert r.status_code == 502 and "The port may be off" in r.json()["error"]
+    assert caches["poe-rate-limit"]._cache == {}
+
+
+@pytest.mark.parametrize("off, on, says", [
+    ("off", "fails", "was switched off and the switch did not confirm switching it back on"),
+    ("fails", "fails", "confirmed neither"),
+    ("fails", "on", "may or may not have restarted"),
+])
+def test_a_failure_text_for_the_visitor_never_carries_the_switchs_error(scripted, off, on, says):
+    lost = OSError(f"connect to {ADDRESS} failed")
+    scripted(lost if off == "fails" else off, *([lost] * views.ON_ATTEMPTS if on == "fails" else [on]))
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert r.status_code == 502 and ADDRESS not in r.json()["error"]
+    assert says in r.json()["error"]
+
+
+def test_an_off_without_an_answer_is_not_called_a_reset_that_did_not_happen(scripted):
+    # the switch may have taken the off and only its answer was lost
+    scripted(TimeoutError("no answer"), "on")
+    error = post("/toggle", {"switch": 2, "port": PORT}).json()["error"]
+    assert "nothing was reset" not in error and "the port is on" in error
+
+
+def test_any_failure_to_read_the_state_is_a_502_with_a_fixed_text(switch_2_untouchable, monkeypatch, caplog):
+    class Unreadable:
+        def state(self):
+            raise OSError(f"no route to {ADDRESS}")
+    monkeypatch.setattr(views, "open_port", lambda ref: Unreadable())
+    r = post("/status", {"switch": 2, "port": PORT})
+    assert r.status_code == 502
+    assert r.json()["error"].startswith("switch:") and ADDRESS not in r.json()["error"]
+    assert ADDRESS in caplog.text
 
 
 def test_a_reset_whose_on_failed_still_releases_the_board_lost_power(scripted, no_release):
@@ -962,7 +1010,7 @@ def test_a_reset_whose_off_failed_releases_nothing(scripted, no_release):
 
 
 def test_an_off_the_switch_answers_on_releases_nothing(scripted, no_release):
-    scripted("on")
+    scripted("on", "on")
     assert confirmed(post("/power", {"switch": 2, "port": PORT, "on": False})) == {"state": "on", "next_in": 0}
     assert no_release == []
     # the port is as it was, so it is not held: the off can be tried again at once
@@ -970,7 +1018,7 @@ def test_an_off_the_switch_answers_on_releases_nothing(scripted, no_release):
 
 
 def test_an_on_the_switch_answers_off_holds_nothing(scripted, no_release):
-    scripted("off")
+    scripted("off", "off")
     assert confirmed(post("/power", {"switch": 2, "port": PORT, "on": True})) == {"state": "off", "next_in": 0}
     # the port is as it was, so it is not held: the on can be tried again at once
     assert post("/power", {"switch": 2, "port": PORT, "on": True}).status_code == 200
@@ -1128,3 +1176,244 @@ def test_the_sites_own_fetch_switches_the_link(switch_2):
 @pytest.mark.parametrize("method", ["get", "put", "delete"])
 def test_link_answers_only_post(switch_2_untouchable, method):
     assert getattr(Client(), method)("/link").status_code == 405
+
+
+# --- a switch that answers with an error is a 502, never a null or a success --------------------------------------
+
+ADDRESS = "192.0.2.77"  # a switch's management address: it must never reach a visitor
+
+
+@pytest.fixture()
+def snmp_v3(legacy_switch, monkeypatch):
+    """The legacy switch through the real utils.py, with only pysnmp's get_cmd and set_cmd replaced: `answer` is the
+    (errorIndication, errorStatus, errorIndex, varBinds) they return. Nothing is sent."""
+
+    answer = {}
+    params = {"host": ADDRESS, "username": "u", "authKey": "k" * 12, "privKey": "p" * 12, "oid": "1.3.6.1.2.1.105.1.1.1.3.1",
+              "authProtocol": v3arch.asyncio.USM_AUTH_HMAC96_MD5, "privProtocol": v3arch.asyncio.USM_PRIV_CBC56_DES}
+
+    async def cmd(*args):
+        return answer["value"]
+
+    monkeypatch.setattr(utils.v3arch.asyncio, "get_cmd", cmd)
+    monkeypatch.setattr(utils.v3arch, "set_cmd", cmd)
+    monkeypatch.setattr(switches, "mk_params", lambda: dict(params))
+    monkeypatch.setattr(utils, "mk_params", lambda: dict(params))
+    monkeypatch.setattr(switches, "snmp_get_state", utils.snmp_get_state)
+    monkeypatch.setattr(switches, "snmp_set_state", utils.snmp_set_state)
+    return answer
+
+
+def timed_out():
+    return (f"No SNMP response received before timeout from {ADDRESS}", 0, 0, [])
+
+
+BROKEN_ANSWERS = {
+    "errorIndication": timed_out,
+    "errorStatus": lambda: (None, "noSuchName", 1, []),
+    "unknown value": lambda: (None, 0, 0, [("oid", 7)]),
+}
+
+
+def assert_visitor_told_nothing_of_the_switch(r):
+    assert r.status_code == 502
+    error = r.json()["error"]
+    assert error.startswith("switch:") and ADDRESS not in error and "timeout" not in error, error
+
+
+@pytest.mark.parametrize("answer", BROKEN_ANSWERS.values(), ids=BROKEN_ANSWERS.keys())
+def test_a_legacy_status_the_switch_answered_with_an_error_is_a_502_with_the_reason_logged(snmp_v3, answer, caplog):
+    snmp_v3["value"] = answer()
+    assert_visitor_told_nothing_of_the_switch(post("/status", {"port": "9"}))
+    assert any(r.exc_info for r in caplog.records)  # the reason is in the log, with its chain
+
+
+@pytest.mark.parametrize("answer", BROKEN_ANSWERS.values(), ids=BROKEN_ANSWERS.keys())
+def test_a_legacy_toggle_the_switch_answered_with_an_error_is_a_502_and_holds_nothing(snmp_v3, answer):
+    snmp_v3["value"] = answer()
+    assert_visitor_told_nothing_of_the_switch(post("/toggle", {"port": "9"}))
+    assert caches["poe-rate-limit"]._cache == {}
+
+
+@pytest.mark.parametrize("answer", BROKEN_ANSWERS.values(), ids=BROKEN_ANSWERS.keys())
+def test_a_legacy_power_the_switch_answered_with_an_error_is_a_502_and_holds_nothing(snmp_v3, answer):
+    snmp_v3["value"] = answer()
+    assert_visitor_told_nothing_of_the_switch(power({"port": 9, "on": False}))
+    assert caches["poe-rate-limit"]._cache == {}
+
+
+def test_the_utils_cli_fails_loud_when_the_switch_answers_with_an_error(snmp_v3, monkeypatch, capsys):
+    snmp_v3["value"] = timed_out()
+    monkeypatch.setattr("sys.argv", ["utils.py", "9"])
+    assert utils.main() != 0
+    assert "timeout" in capsys.readouterr().err
+
+
+def test_the_utils_cli_still_reads_and_sets(snmp_v3, monkeypatch, capsys):
+    snmp_v3["value"] = (None, 0, 0, [("oid", 1)])
+    monkeypatch.setattr("sys.argv", ["utils.py", "9", "2"])
+    assert utils.main() == 0
+    assert "state='on'" in capsys.readouterr().out
+
+
+def test_a_library_error_text_does_not_reach_the_visitor_but_is_logged(switch_2, monkeypatch, caplog):
+    def refuse(self):
+        raise NetgearSwitchError(f"connect to {ADDRESS} failed")
+    monkeypatch.setattr(switches.SyncSwitch, "get_poe", refuse)
+    assert_visitor_told_nothing_of_the_switch(post("/status", {"port": str(PORT), "switch": 2}))
+    assert ADDRESS in caplog.text
+
+
+@pytest.mark.parametrize("path, body", [("/status", {}), ("/power", {"on": False})])
+def test_a_port_the_switch_does_not_list_as_poe_is_a_502_not_a_null(switch_2, monkeypatch, path, body):
+    monkeypatch.setattr(switches.SyncSwitch, "get_poe", lambda self: [])
+    r = post(path, {"port": str(PORT), "switch": 2} | body)
+    assert r.status_code == 502 and "not listed" in r.json()["error"]
+
+
+# --- the board page is told after the switch is done, and a page that cannot be told changes nothing ---------
+
+class HungLayer:
+    async def group_send(self, group, message):
+        await asyncio.sleep(3600)
+
+
+class BrokenLayer:
+    async def group_send(self, group, message):
+        raise ConnectionError(f"redis at {ADDRESS} is down")
+
+
+@pytest.fixture(params=["broken", "hung", "missing"])
+def board_page_down(request, monkeypatch):
+    layer = {"broken": BrokenLayer(), "hung": HungLayer(), "missing": None}[request.param]
+    monkeypatch.setattr(views, "get_channel_layer", lambda: layer)
+    monkeypatch.setattr(views, "BOARD_PAGE_SECONDS", 0.05)
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_the_on(scripted, no_release, board_page_down, caplog):
+    port = scripted("off", "on")
+    r = post("/toggle", {"switch": 2, "port": PORT})
+    assert (r.status_code, r.json()) == (200, {str(PORT): ["off", "on"]})
+    assert port.sent == [False, True]
+    assert no_release == [(2, PORT, "power-cycle")]
+    assert any(r.exc_info for r in caplog.records)  # logged, not raised
+    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 429  # the claim is held as for a cycle
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_the_sites_own_cycle(scripted, board_page_down):
+    port = scripted("off", "on")
+    assert views.cycle_port(2, PORT, WHY) == ["off", "on"]
+    assert port.sent == [False, True]
+
+
+def test_a_board_page_that_cannot_be_told_still_leaves_a_failed_cycle_released(scripted, board_page_down):
+    scripted("off", *[TimeoutError("no answer")] * views.ON_ATTEMPTS)
+    assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 502
+    assert caches["poe-rate-limit"]._cache == {}
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_a_power_answer(scripted, no_release, board_page_down):
+    scripted("off", "off")
+    assert confirmed(power({"switch": 2, "port": PORT, "on": False})) == {"state": "off", "next_in": 10}
+    assert no_release == [(2, PORT, "power-off")]
+
+
+def test_a_board_page_that_cannot_be_told_does_not_stop_a_link_answer(switch_2, board_page_down):
+    assert confirmed(link({"switch": 2, "port": PORT, "enabled": False})) == {"link": "disabled", "next_in": 10}
+
+
+def test_the_board_page_is_told_only_after_the_switch_is_done(scripted, no_release, monkeypatch):
+    seen = []
+    port = scripted("off", "on")
+    real_set = port.set
+    port.set = lambda on: (seen.append(("switch", on)), real_set(on))[1]
+    monkeypatch.setattr(views, "tell_board_page", lambda ref, line: seen.append(("page", line)))
+    views.cycle_port(2, PORT, WHY)
+    assert seen == [("switch", False), ("switch", True),
+                    ("page", f"snmp: power cycle: {WHY}"), ("page", "snmp: set power off"),
+                    ("page", "snmp: set power on")]
+
+
+# --- no community: nothing is claimed, whichever view ------------------------------------------------------------
+
+@pytest.mark.parametrize("path, body", [("/toggle", {}), ("/power", {"on": False}), ("/link", {"enabled": False})])
+def test_without_a_community_nothing_is_claimed(switch_2_untouchable, monkeypatch, path, body):
+    monkeypatch.delenv("FPGAS_SWITCH_COMMUNITY_2")
+    r = post(path, {"switch": 2, "port": PORT} | body)
+    assert r.status_code == 503 and "community" in r.json()["error"]
+    assert caches["poe-rate-limit"]._cache == {}
+
+
+# --- utils.mk_params: the legacy switch's SNMPv3 settings ----------------------------------------------------------
+
+SECRET = "s3cret-value"
+asyncio_v3 = v3arch.asyncio
+
+
+@pytest.fixture()
+def snmp_env(monkeypatch):
+    for name, value in {"HOST": ADDRESS, "USERNAME": "u", "OID": "1.3.6", "AUTH_PROTOCOL": "MD5", "AUTHKEY": SECRET,
+                        "PRIV_PROTOCOL": "DES", "PRIVKEY": SECRET}.items():
+        monkeypatch.setenv(f"SNMP_SWITCH_{name}", value)
+    return monkeypatch
+
+
+@pytest.mark.parametrize("auth, priv, want_auth, want_priv", [
+    ("MD5", "DES", asyncio_v3.USM_AUTH_HMAC96_MD5, asyncio_v3.USM_PRIV_CBC56_DES),  # production
+    ("SHA512", "AES128", asyncio_v3.USM_AUTH_HMAC384_SHA512, asyncio_v3.USM_PRIV_CFB128_AES),  # production
+    ("SHA", "AES", asyncio_v3.USM_AUTH_HMAC96_SHA, asyncio_v3.USM_PRIV_CFB128_AES),
+    ("NoAuth", "NoPriv", asyncio_v3.USM_AUTH_NONE, asyncio_v3.USM_PRIV_NONE),
+    ("SHA256", "AES192BLMT", asyncio_v3.USM_AUTH_HMAC192_SHA256, asyncio_v3.USM_PRIV_CFB192_AES_BLUMENTHAL),
+    ("SHA384", "AES256BLMT", asyncio_v3.USM_AUTH_HMAC256_SHA384, asyncio_v3.USM_PRIV_CFB256_AES_BLUMENTHAL),
+    ("SHA224", "3DES", asyncio_v3.USM_AUTH_HMAC128_SHA224, asyncio_v3.USM_PRIV_CBC168_3DES),
+])
+def test_the_protocols_map_to_the_constants_pysnmp_has(snmp_env, auth, priv, want_auth, want_priv):
+    snmp_env.setenv("SNMP_SWITCH_AUTH_PROTOCOL", auth)
+    snmp_env.setenv("SNMP_SWITCH_PRIV_PROTOCOL", priv)
+    params = utils.mk_params()
+    assert (params["authProtocol"], params["privProtocol"]) == (want_auth, want_priv)
+    assert (params["host"], params["username"], params["oid"]) == (ADDRESS, "u", "1.3.6")
+
+
+@pytest.mark.parametrize("name", ["HOST", "USERNAME", "OID", "AUTH_PROTOCOL", "PRIV_PROTOCOL", "AUTHKEY", "PRIVKEY"])
+def test_a_missing_setting_names_the_variable(snmp_env, name):
+    snmp_env.delenv(f"SNMP_SWITCH_{name}")
+    with pytest.raises(utils.PoeConfigError, match=f"SNMP_SWITCH_{name} is not set"):
+        utils.mk_params()
+
+
+@pytest.mark.parametrize("name", ["AUTH_PROTOCOL", "PRIV_PROTOCOL"])
+def test_a_protocol_there_is_no_constant_for_is_refused_without_its_value(snmp_env, name):
+    snmp_env.setenv(f"SNMP_SWITCH_{name}", SECRET)
+    with pytest.raises(utils.PoeConfigError, match=f"SNMP_SWITCH_{name} is not one of") as e:
+        utils.mk_params()
+    assert SECRET not in str(e.value)
+
+
+def test_a_key_is_not_needed_by_no_auth_and_no_priv(snmp_env):
+    snmp_env.setenv("SNMP_SWITCH_AUTH_PROTOCOL", "NoAuth")
+    snmp_env.setenv("SNMP_SWITCH_PRIV_PROTOCOL", "NoPriv")
+    snmp_env.delenv("SNMP_SWITCH_AUTHKEY")
+    snmp_env.delenv("SNMP_SWITCH_PRIVKEY")
+    assert utils.mk_params()["privProtocol"] == asyncio_v3.USM_PRIV_NONE
+
+
+def test_an_unconfigured_legacy_switch_is_a_503_naming_the_variable(snmp_env):
+    snmp_env.delenv("SNMP_SWITCH_OID")
+    policy.OFFERED.add((None, 9))
+    r = post("/status", {"port": "9"})
+    assert r.status_code == 503 and "SNMP_SWITCH_OID" in r.json()["error"]
+
+
+def test_the_utils_cli_test_option_prints_no_secret(snmp_env, monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["utils.py", "--test", "9"])
+    assert utils.main() == 0
+    out = capsys.readouterr()
+    assert SECRET not in out.out + out.err and "authKey" in out.out
+
+
+def test_the_utils_cli_names_a_missing_variable_and_fails(snmp_env, monkeypatch, capsys):
+    snmp_env.delenv("SNMP_SWITCH_HOST")
+    monkeypatch.setattr("sys.argv", ["utils.py", "9"])
+    assert utils.main() == 1
+    assert "SNMP_SWITCH_HOST" in capsys.readouterr().err

@@ -17,6 +17,7 @@ Two deployment shapes exist and both must keep working:
 Neither configured is a service error (503), not a traceback.
 """
 
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -24,21 +25,25 @@ from dataclasses import dataclass
 from asgiref.sync import async_to_sync
 from netgear_switch import SyncSwitch, get_model
 
-from snmp_switch.utils import mk_params, snmp_get_state, snmp_set_state
-from switch_setup.cli import load_specs
+from snmp_switch.utils import PoeConfigError, SnmpError, mk_params, snmp_get_state, snmp_set_state
+from switch_setup.cli import SwitchesFileError, load_specs
 from switch_setup.plan import SwitchSpec
+
+log = logging.getLogger(__name__)
 
 CONFIG_ENV = "FPGAS_SWITCHES_CONFIG"
 COMMUNITY_ENV = "FPGAS_SWITCH_COMMUNITY"
 LEGACY_HOST_ENV = "SNMP_SWITCH_HOST"
 
 
-class PoeConfigError(Exception):
-    """The service is not (fully) configured for PoE control."""
-
-
 class PoeRequestError(Exception):
     """The request does not identify a configured switch port."""
+
+
+class PoeSwitchError(Exception):
+    """The switch did not do what was asked, or its answer cannot be used. The message is fixed text that may be shown
+    to a visitor: it never carries the switch's own error text (which can name its management address); that is
+    logged where the failure is caught, from the exception this one was raised from."""
 
 
 class PoeNotABoardPort(Exception):
@@ -56,7 +61,8 @@ class LibraryPort:
     def state(self):
         status = next((p for p in self.switch.get_poe() if p.port == self.port), None)
         if status is None:
-            return None
+            raise PoeSwitchError(f"switch: port {self.port} is not listed by the switch as a PoE port; "
+                                 f"its power state is not known")
         return "on" if status.admin_enabled else "off"
 
     def set(self, on):
@@ -78,6 +84,9 @@ class LibraryPort:
         return self.link_state()
 
 
+LEGACY_FAILED = "switch: the switch did not answer, or answered with something that is neither on nor off"
+
+
 @dataclass
 class LegacyPort:
     """One port on the legacy single SNMPv3 switch (utils.py, unchanged)."""
@@ -85,10 +94,16 @@ class LegacyPort:
     params: dict
 
     def state(self):
-        return async_to_sync(snmp_get_state)(**self.params)["state"]
+        try:
+            return async_to_sync(snmp_get_state)(**self.params)["state"]
+        except SnmpError as e:
+            raise PoeSwitchError(LEGACY_FAILED) from e
 
     def set(self, on):
-        return async_to_sync(snmp_set_state)(state="1" if on else "2", **self.params)["state"]
+        try:
+            return async_to_sync(snmp_set_state)(state="1" if on else "2", **self.params)["state"]
+        except SnmpError as e:
+            raise PoeSwitchError(LEGACY_FAILED) from e
 
     def set_link(self, enabled):
         raise PoeConfigError("link control needs the switches file (the per-port-VLAN switches); "
@@ -139,8 +154,17 @@ def is_access_port(spec, port):
             and port not in spec.downstream_trunk_ports)
 
 
+def _specs():
+    """The switches of the file CONFIG_ENV names. What is wrong with it goes to the log, not to a visitor."""
+    try:
+        return load_specs(os.environ[CONFIG_ENV])
+    except SwitchesFileError as exc:
+        log.exception("the switches file cannot be used")
+        raise PoeConfigError(f"PoE control is not configured: the file {CONFIG_ENV} names cannot be used") from exc
+
+
 def _library_ref(body, port):
-    specs = load_specs(os.environ[CONFIG_ENV])
+    specs = _specs()
     index = body.get("switch")
     if index is None:
         if len(specs) != 1:
@@ -216,7 +240,7 @@ def configured_specs():
     order; [] when the file is not configured (the legacy scheme or nothing)."""
     if CONFIG_ENV not in os.environ:
         return []
-    return load_specs(os.environ[CONFIG_ENV])
+    return _specs()
 
 
 def legacy_configured():

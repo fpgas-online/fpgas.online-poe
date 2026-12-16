@@ -34,7 +34,32 @@ def test_it_will_not_start_without_a_site_name(monkeypatch):
         call_command("switch_poller")
 
 
-@override_settings(SWITCH_POLLER_SITE="welland")
+LOGIN = {"host": "127.0.0.1", "port": 1883, "username": "fpgas-gateway", "password": "the-gateways-own"}
+
+
+@pytest.mark.parametrize("missing", ["username", "password"])
+def test_it_will_not_start_without_the_broker_login(monkeypatch, missing):
+    """The broker drops an anonymous client's port records (fpgas.online-site issue 258): no login, no poller, and the
+    message names the infra change that writes it."""
+    broker = {k: v for k, v in LOGIN.items() if k != missing}
+    with override_settings(SWITCH_POLLER_SITE="welland", FLEET_MQTT=broker), \
+            pytest.raises(CommandError, match=f'"{missing}".*infra pull request 388'):
+        call_command("switch_poller")
+    assert "username" in switch_poller.FLEET_MQTT_KEYS  # what fpgas.online-infra checks for
+
+
+def test_a_refused_login_ends_the_process(monkeypatch):
+    import paho.mqtt.client as mqtt
+    stopped = []
+    monkeypatch.setattr(switch_poller, "stop_process", lambda: stopped.append(1))
+    switch_poller.on_connect(None, None, {}, mqtt.ReasonCode(mqtt.PacketTypes.CONNACK, identifier=0), None)
+    assert stopped == []
+    # 135, "Not authorized": what mosquitto answers a wrong password with
+    switch_poller.on_connect(None, None, {}, mqtt.ReasonCode(mqtt.PacketTypes.CONNACK, identifier=135), None)
+    assert stopped == [1]
+
+
+@override_settings(SWITCH_POLLER_SITE="welland", FLEET_MQTT=LOGIN)
 def test_it_will_not_start_without_switches(monkeypatch):
     monkeypatch.delenv("FPGAS_SWITCHES_CONFIG", raising=False)
     with pytest.raises(CommandError, match="no per-port-VLAN switches"):
