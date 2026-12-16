@@ -48,14 +48,56 @@ def test_it_will_not_start_without_the_broker_login(monkeypatch, missing):
     assert "username" in switch_poller.FLEET_MQTT_KEYS  # what fpgas.online-infra checks for
 
 
-def test_a_refused_login_ends_the_process(monkeypatch):
-    import paho.mqtt.client as mqtt
-    stopped = []
-    monkeypatch.setattr(switch_poller, "stop_process", lambda: stopped.append(1))
-    switch_poller.on_connect(None, None, {}, mqtt.ReasonCode(mqtt.PacketTypes.CONNACK, identifier=0), None)
+@pytest.fixture(autouse=True)
+def stopped(monkeypatch):
+    """A refused connect ends the process with SIGTERM: in a test it is only recorded, never sent to pytest."""
+    calls = []
+    monkeypatch.setattr(switch_poller, "stop_process", lambda: calls.append(1))
+    return calls
+
+
+def test_a_refused_login_ends_the_process(stopped, caplog):
+    client, clock, broker = make()
+    broker.on_connect(client, None, mqtt.ConnectFlags(False), ReasonCode(PacketTypes.CONNACK, identifier=0), None)
     assert stopped == []
     # 135, "Not authorized": what mosquitto answers a wrong password with
-    switch_poller.on_connect(None, None, {}, mqtt.ReasonCode(mqtt.PacketTypes.CONNACK, identifier=135), None)
+    broker.on_connect(client, None, mqtt.ConnectFlags(False), ReasonCode(PacketTypes.CONNACK, identifier=135), None)
+    assert stopped == [1]
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL] == [
+        "the broker refused the switch poller: Not authorized"]
+
+
+class Started(Exception):
+    """Raised by the test client's connect_async: the command has set everything up and is about to connect."""
+
+
+@override_settings(SWITCH_POLLER_SITE="welland", FLEET_MQTT=LOGIN)
+def test_the_command_connects_with_the_login_and_a_refused_login_ends_the_process(monkeypatch, stopped):
+    """The client the command connects has the login, and its on_connect is the one that ends the process on a refused
+    login: the outage logging's callbacks and the login's stop are one callback, so neither can replace the other."""
+    made = []
+
+    class Client(mqtt.Client):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            made.append(self)
+
+        def connect_async(self, *args, **kwargs):
+            raise Started
+
+    spec = type("Spec", (), {"index": 1, "mgmt_host": "192.0.2.1"})()
+    monkeypatch.setattr(switch_poller, "configured_specs", lambda: [spec])
+    monkeypatch.setattr(switch_poller, "switch_community", lambda s: "made-up")
+    monkeypatch.setattr(switch_poller, "NetsnmpCliClient", lambda *a, **k: object())
+    monkeypatch.setattr(switch_poller.gateway, "read_with_retry", lambda *a: {})
+    monkeypatch.setattr(switch_poller.mqtt, "Client", Client)
+    with pytest.raises(Started):
+        call_command("switch_poller")
+    client, = made
+    assert client._username == LOGIN["username"].encode() and client._password == LOGIN["password"].encode()
+    client.on_connect(client, None, mqtt.ConnectFlags(False), ReasonCode(PacketTypes.CONNACK, identifier=0), None)
+    assert stopped == []
+    client.on_connect(client, None, mqtt.ConnectFlags(False), ReasonCode(PacketTypes.CONNACK, identifier=135), None)
     assert stopped == [1]
 
 

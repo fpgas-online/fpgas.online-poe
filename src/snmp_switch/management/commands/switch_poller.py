@@ -49,16 +49,6 @@ def stop_process():
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-def on_connect(client, userdata, flags, reason_code, properties):
-    """A refused login does not get better by trying again: say so and stop, rather than poll on with every record
-    waiting in a queue that will never drain."""
-    if reason_code.is_failure:
-        log.critical("the broker refused the switch poller: %s", reason_code)
-        stop_process()
-    else:
-        log.info("connected to the broker")
-
-
 def notify(state):
     """sd_notify(3) without a dependency: one datagram to $NOTIFY_SOCKET, when systemd gave one."""
     path = os.environ.get("NOTIFY_SOCKET")
@@ -123,13 +113,17 @@ class Broker:
     @guarded
     def on_connect(self, client, userdata, flags, reason_code, properties):
         with self.lock:
-            if reason_code.is_failure:
-                self._away("connect failed", f"refused by the broker: {reason_code}")
+            if not reason_code.is_failure:
+                length = self.clock() - self.since
+                self.connected, self.said = True, False
+                log.info("MQTT connected to %s after %s away; %d waiting", self.where, duration(length),
+                         self.waiting())
                 return
-            length = self.clock() - self.since
-            self.connected, self.said = True, False
-            log.info("MQTT connected to %s after %s away; %d waiting", self.where, duration(length),
-                     self.waiting())
+            self._away("connect failed", f"refused by the broker: {reason_code}")
+        # A refused login does not get better by trying again: say so and stop, rather than poll on with every record
+        # waiting in a queue that will never drain. Outside the lock: the signal ends the process.
+        log.critical("the broker refused the switch poller: %s", reason_code)
+        stop_process()
 
     @guarded
     def on_connect_fail(self, client, userdata):
@@ -213,7 +207,6 @@ class Command(BaseCommand):
 
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         client.username_pw_set(broker["username"], broker["password"])
-        client.on_connect = on_connect
         # connect in the background and keep reconnecting: a broker that is not up yet (a fresh gateway's converge
         # starts this before the broker exists) or restarts must not stop the polling; qos 1 messages wait in paho's
         # queue until it is back
