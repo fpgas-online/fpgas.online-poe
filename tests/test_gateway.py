@@ -1,5 +1,7 @@
 """snmp_switch.gateway: ports.conf and the dnsmasq lease file, parsed strictly."""
 
+from pathlib import Path
+
 import pytest
 
 from snmp_switch import gateway
@@ -118,3 +120,37 @@ def test_a_lease_file_that_never_reads_the_same_twice_is_an_error(tmp_path):
     path.write_text(LEASES)
     with pytest.raises(GatewayFileError):
         read_leases(path, sleep=lambda s: path.write_text(LEASES * (next(count) + 2)))
+
+
+@pytest.mark.parametrize("line", [
+    "dhcp-range=tag:v2101,10.21.1.1,10.21.1.1,255.255.0.0",  # no lease time
+    "dhcp-range=tag:v2101,10.21.1.1,10.21.1.1,5m",  # no netmask
+    "dhcp-range=tag:v2101,10.21.1.1,10.21.1.1,255.255.0.0,5m,extra",
+    "dhcp-range=tag:v2101,2404:e80:a137:2101::1,2404:e80:a137:2101::1,64,5m",  # no off-link
+    "dhcp-range=tag:v2101,2404:e80:a137:2101::1,2404:e80:a137:2101::1,off-link,sixty-four,5m",
+    "dhcp-range=tag:v210,10.21.1.1,10.21.1.1,255.255.0.0,5m",  # a tag that is not v and four digits
+    "dhcp-range=tag:v21011,10.21.1.1,10.21.1.1,255.255.0.0,5m",
+    "dhcp-range=tag:v2101 10.21.1.1,10.21.1.1,255.255.0.0,5m",
+    "dhcp-range=tag:v2101,not-an-address,not-an-address,255.255.0.0,5m",
+    "dhcp-range=tag:v2101,10.21.1.1,10.21.1.1,255.255.0.0,five",
+    "dhcp-range=tag:v2100,10.21.1.1,10.21.1.1,255.255.0.0,5m",  # not a per-port VLAN
+    "dhcp-range=tag:v2101,10.21.1.1",
+])
+def test_a_per_port_range_line_that_is_not_the_known_shape_is_refused_and_named(line):
+    with pytest.raises(GatewayFileError) as error:
+        parse_ports_conf(PORTS_CONF + line + "\n")
+    assert line in str(error.value)
+
+
+def test_a_range_of_an_interface_that_is_not_a_per_port_one_is_not_looked_at():
+    text = PORTS_CONF + "dhcp-range=tag:vmbr0,10.0.0.2,10.0.0.9,255.255.255.0,1h\n"
+    assert parse_ports_conf(text) == parse_ports_conf(PORTS_CONF)
+
+
+def test_the_file_infra_renders_is_still_accepted():
+    # tests/data/ports.conf.rendered is fpgas.online-infra's roles/pxe/templates/ports.conf.j2 rendered for two
+    # switches of 2 and 3 ports with a setup port (origin/main of that repository, 12 December 2026)
+    path = Path(__file__).parent / "data" / "ports.conf.rendered"
+    addresses, seconds = parse_ports_conf(path.read_text())
+    assert sorted(addresses) == [(1, 1), (1, 2), (2, 1), (2, 2), (2, 3)]
+    assert addresses[(2, 3)] == {"10.21.2.3", "2404:e80:a137:2102::3"} and seconds == 300

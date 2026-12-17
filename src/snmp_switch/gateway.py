@@ -17,7 +17,10 @@ PORTS_CONF = "/etc/dnsmasq.d/ports.conf"
 LEASE_FILE = "/var/lib/misc/dnsmasq.leases"
 
 _IFACE = re.compile(r"v([0-9]{4})")
-_RANGE = re.compile(r"dhcp-range=tag:(v[0-9]{4}),([^,]+),([^,]+),(.*)")
+# a line is a per-port range when its tag is v and a digit: from there on it must have exactly the shape the pxe
+# role renders, or the file is refused (a line passed over would leave that port's leases unreconciled)
+_PER_PORT = re.compile(r"dhcp-range=tag:v[0-9]")
+_RANGE = re.compile(r"dhcp-range=tag:(v[0-9]{4}),([^,\s]+),([^,\s]+),(.*)")
 _LEASE_TIME = re.compile(r"([0-9]+)([smhd]?)")
 _UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 
@@ -44,23 +47,48 @@ def _seconds(text):
     return int(m[1]) * _UNITS[m[2]]
 
 
+def _per_port_range(line):
+    """(iface, address, lease seconds) of one per-port range line, in the shape ports.conf.j2 renders:
+    ``dhcp-range=tag:v<vlan>,<ip>,<ip>,<netmask>,<time>`` for IPv4, ``...,<ip6>,<ip6>,off-link,<prefix>,<time>``
+    for IPv6."""
+    m = _RANGE.fullmatch(line)
+    if not m:
+        raise GatewayFileError("not dhcp-range=tag:v<vlan>,<address>,<address>,<options>")
+    iface, start, end, rest = m.groups()
+    if start != end:
+        raise GatewayFileError(f"a per-port range must be one address, not {start}-{end}")
+    ip = ipaddress.ip_address(start)
+    options = rest.split(",")
+    if ip.version == 4:
+        shape = len(options) == 2
+        if shape:
+            ipaddress.IPv4Address(options[0])  # the netmask
+    else:
+        shape = len(options) == 3 and options[0] == "off-link" and options[1].isdigit()
+    if not shape:
+        raise GatewayFileError("the options are not <netmask>,<time> (IPv4) or off-link,<prefix>,<time> (IPv6)")
+    port_of_vlan(int(_IFACE.fullmatch(iface)[1]))
+    return iface, ip, _seconds(options[-1])
+
+
 def parse_ports_conf(text):
     """({(switch, port): {address, ...}}, lease seconds) from ports.conf's per-port dhcp-range lines.
 
-    Every per-port range must have the same lease time (the poller's lease-age guard depends on one value)."""
+    Strict: a line that starts like a per-port range (``dhcp-range=tag:v`` and a digit) but is not in the shape
+    the pxe role renders is a GatewayFileError naming it. Every per-port range must have the same lease time (the
+    poller's lease-age guard depends on one value)."""
     addresses = {}
     times = set()
     for line in text.splitlines():
-        m = _RANGE.fullmatch(line.strip())
-        if not m:
+        line = line.strip()
+        if not _PER_PORT.match(line):
             continue
-        iface, start, end, rest = m.groups()
-        if start != end:
-            raise GatewayFileError(f"{iface}: a per-port range must be one address, not {start}-{end}")
-        ip = ipaddress.ip_address(start)
-        key = port_of_vlan(int(_IFACE.fullmatch(iface)[1]))
-        addresses.setdefault(key, set()).add(str(ip))
-        times.add(_seconds(rest.split(",")[-1]))
+        try:
+            iface, ip, seconds = _per_port_range(line)
+        except (GatewayFileError, ValueError) as exc:  # ValueError: an address that is not one
+            raise GatewayFileError(f'ports.conf line "{line}": {exc}') from None
+        addresses.setdefault(port_of_vlan(int(_IFACE.fullmatch(iface)[1])), set()).add(str(ip))
+        times.add(seconds)
     if not addresses:
         raise GatewayFileError("no per-port dhcp-range lines")
     if len(times) != 1:

@@ -13,11 +13,14 @@ Settings the site supplies:
 - ``SNMP_SWITCH_LEASE_RELEASE``: whether releases run (snmp_switch.release).
 """
 
+import functools
 import json
 import logging
 import os
 import signal
 import socket
+import sys
+import threading
 import time
 
 import paho.mqtt.client as mqtt
@@ -26,7 +29,7 @@ from django.core.management.base import BaseCommand, CommandError
 from netgear_switch.transport.sync.snmp_netsnmp_cli import NetsnmpCliClient
 
 from snmp_switch import gateway
-from snmp_switch.poller import Poller, request_oids
+from snmp_switch.poller import OUTAGE_LOG_SECONDS, Poller, duration, request_oids
 from snmp_switch.release import release_port_lease
 from snmp_switch.switches import configured_specs, switch_community
 
@@ -46,16 +49,6 @@ def stop_process():
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-def on_connect(client, userdata, flags, reason_code, properties):
-    """A refused login does not get better by trying again: say so and stop, rather than poll on with every record
-    waiting in a queue that will never drain."""
-    if reason_code.is_failure:
-        log.critical("the broker refused the switch poller: %s", reason_code)
-        stop_process()
-    else:
-        log.info("connected to the broker")
-
-
 def notify(state):
     """sd_notify(3) without a dependency: one datagram to $NOTIFY_SOCKET, when systemd gave one."""
     path = os.environ.get("NOTIFY_SOCKET")
@@ -66,6 +59,125 @@ def notify(state):
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
         s.connect(path)
         s.sendall(state.encode())
+
+
+def guarded(method):
+    """A paho callback runs in paho's thread, where an exception ends the thread and with it every reconnect and
+    every queued record, with nothing in the journal: log it and carry on."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args):
+        try:
+            return method(self, *args)
+        except Exception:
+            log.exception("MQTT callback %s failed", method.__name__)
+
+    return wrapper
+
+
+class Broker:
+    """The MQTT link in the journal: connect, failed connect and disconnect with the reason, the same repeated line
+    as the poller's outages while the broker is away, and for each record whether it was sent or only queued (paho
+    keeps it in memory, and it is lost if this service restarts). The callbacks are paho's CallbackAPIVersion.VERSION2
+    ones and run in paho's thread; ``tick`` is called from the poll loop."""
+
+    def __init__(self, client, topic, host, port, clock=time.monotonic):
+        self.client, self.topic, self.where, self.clock = client, topic, f"{host}:{port}", clock
+        self.lock = threading.Lock()
+        self.connected = False
+        self.since = self.logged = clock()  # connect_async has just been called: away since now
+        self.said = False  # whether this outage has had its first line
+        self.reason = "not connected yet"
+        # The mids of the records not yet confirmed by the broker, and the mids confirmed (in paho's thread) before
+        # publish() had returned their own. Each record adds its mid to one and the confirmation takes it from the
+        # other, so neither grows while the link works. (MQTTMessageInfo.is_published() is not used: it raises for
+        # any message published while disconnected, whose rc stays MQTT_ERR_NO_CONN.)
+        self.unconfirmed, self.early = set(), set()
+        client.on_connect, client.on_connect_fail, client.on_disconnect, client.on_publish = (
+            self.on_connect, self.on_connect_fail, self.on_disconnect, self.on_publish)
+
+    def waiting(self):
+        return len(self.unconfirmed)
+
+    def _away(self, what, reason):
+        """Under the lock: the broker is not there. The first line of an outage is written at once, the repeats by
+        ``tick``: paho retries with a growing delay, and each retry would otherwise be a line."""
+        now = self.clock()
+        if self.connected:
+            self.connected, self.since, self.said = False, now, False
+        self.reason = reason
+        if not self.said:
+            self.said, self.logged = True, now
+            log.warning("MQTT broker %s: %s (%s)", self.where, what, reason)
+
+    @guarded
+    def on_connect(self, client, userdata, flags, reason_code, properties):
+        with self.lock:
+            if not reason_code.is_failure:
+                length = self.clock() - self.since
+                self.connected, self.said = True, False
+                log.info("MQTT connected to %s after %s away; %d waiting", self.where, duration(length),
+                         self.waiting())
+                return
+            self._away("connect failed", f"refused by the broker: {reason_code}")
+        # A refused login does not get better by trying again: say so and stop, rather than poll on with every record
+        # waiting in a queue that will never drain. Outside the lock: the signal ends the process.
+        log.critical("the broker refused the switch poller: %s", reason_code)
+        stop_process()
+
+    @guarded
+    def on_connect_fail(self, client, userdata):
+        # paho calls this from inside its `except OSError`: the reason is the exception being handled
+        exc = sys.exception()
+        with self.lock:
+            self._away("connect failed", f"{type(exc).__name__}: {exc}" if exc else "no reason given by paho")
+
+    @guarded
+    def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
+        with self.lock:
+            # after a refused CONNACK paho calls this too, with "Unspecified error": that must not replace the
+            # reason the failed connect already gave
+            if self.connected:
+                self._away("disconnected", str(reason_code))
+
+    @guarded
+    def on_publish(self, client, userdata, mid, reason_code, properties):
+        with self.lock:
+            if mid in self.unconfirmed:
+                self.unconfirmed.discard(mid)
+            else:
+                self.early.add(mid)  # confirmed before publish() returned: publish() takes it from here
+
+    @guarded
+    def tick(self):
+        """Log the outage again when OUTAGE_LOG_SECONDS have passed since the last line about it."""
+        with self.lock:
+            now = self.clock()
+            if not self.connected and now - self.logged >= OUTAGE_LOG_SECONDS:
+                self.logged = now
+                log.warning("MQTT broker %s: still not connected for %s (%s); %d waiting", self.where,
+                            duration(now - self.since), self.reason, self.waiting())
+
+    def publish(self, record):
+        payload = json.dumps(record)
+        what = f"switch {record['switch']} port {record['port']}: link {record['link']}"
+        # not under the lock: paho's thread can be in a callback that wants it. From here on nothing may raise
+        # (the change would be published again), except for a message paho did not take
+        info = self.client.publish(self.topic, payload, qos=1)
+        if info.rc == mqtt.MQTT_ERR_QUEUE_SIZE:
+            raise RuntimeError(f"MQTT publish refused: {mqtt.error_string(info.rc)}")
+        with self.lock:
+            if info.mid in self.early:
+                self.early.discard(info.mid)
+            else:
+                self.unconfirmed.add(info.mid)
+            waiting = self.waiting()
+        # rc NO_CONN: the message is queued in paho for the reconnect
+        if info.rc == mqtt.MQTT_ERR_SUCCESS and self.client.is_connected():
+            log.info("%s (sent to the broker)", what)
+        else:
+            odd = "" if info.rc in (mqtt.MQTT_ERR_SUCCESS, mqtt.MQTT_ERR_NO_CONN) else f"; {mqtt.error_string(info.rc)}"
+            log.info("%s (queued, %d waiting for the broker%s)", what, waiting, odd)
 
 
 class Command(BaseCommand):
@@ -95,16 +207,12 @@ class Command(BaseCommand):
 
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         client.username_pw_set(broker["username"], broker["password"])
-        client.on_connect = on_connect
         # connect in the background and keep reconnecting: a broker that is not up yet (a fresh gateway's converge
         # starts this before the broker exists) or restarts must not stop the polling; qos 1 messages wait in paho's
         # queue until it is back
+        link = Broker(client, topic, broker["host"], broker["port"])
         client.connect_async(broker["host"], broker["port"])
         client.loop_start()
-
-        def publish(record):
-            client.publish(topic, json.dumps(record), qos=1)
-            log.info("switch %(switch)s port %(port)s: link %(link)s", record)
 
         poller = Poller(
             specs=specs,
@@ -112,22 +220,25 @@ class Command(BaseCommand):
             port_table=lambda: gateway.read_with_retry(gateway.PORTS_CONF, gateway.parse_ports_conf),
             leases=gateway.read_leases,
             release=lambda spec, port, cause: release_port_lease(spec.index, port, cause),
-            publish=publish,
+            publish=link.publish,
             keepalive=lambda: notify("WATCHDOG=1"),
         )
         log.info("polling %d switches every %s s; topic %s", len(specs), period, topic)
         notify("READY=1")
-        run(poller, period)
+        run(poller, period, broker=link)
 
 
-def run(poller, period, polls=None, sleep=time.sleep, clock=time.monotonic):
+def run(poller, period, polls=None, sleep=time.sleep, clock=time.monotonic, broker=None):
     """Poll every `period` seconds (forever, or `polls` times): WATCHDOG=1 after each complete poll, and a summary
-    line every SUMMARY_POLLS. An exception from a poll ends the process: systemd restarts it (Restart=always)."""
+    line every SUMMARY_POLLS (a poll that read nothing still counts: the journal says so, see snmp_switch.poller; the
+    broker's outage is repeated from here through ``broker.tick``). An exception from a poll ends the process: systemd restarts it (Restart=always)."""
     done = 0
     while polls is None or done < polls:
         started = clock()
         poller.poll_once()
         notify("WATCHDOG=1")
+        if broker is not None:
+            broker.tick()
         done += 1
         if poller.polls % SUMMARY_POLLS == 0:
             log.info("%d polls: %s", poller.polls, poller.totals)
