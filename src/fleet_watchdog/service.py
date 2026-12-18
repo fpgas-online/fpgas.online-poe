@@ -28,16 +28,20 @@ from netgear_switch.snmp_write import PoeCycleTimeouts
 from switch_setup.cli import load_specs
 
 from . import memory
+from . import ping as ping_mod
 from .config import WatchdogConfig
 from .cycle import clear_fault, cycle_port
 from .policy import (
     BoardState,
     Camera,
     Decision,
+    LinkDecision,
     Observation,
     Reason,
     boards_without_power,
     decide,
+    decide_link,
+    link_dead,
     ports_to_recover,
 )
 from .probe import SshProbe, probe_all
@@ -72,9 +76,12 @@ class Watchdog:
         clock: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
         poe_timeouts: PoeCycleTimeouts | None = None,
+        ping: Callable[[str], bool] | None = None,
     ) -> None:
         self.cfg = cfg
         self.probe = probe or SshProbe(cfg)
+        # The narrow mode's only look at a board (cfg.mode "link"): True if something answers at its address.
+        self.ping = ping or ping_mod.answers
         self.clock = clock
         self.wall = wall
         # Set on SIGTERM and SIGINT. The flag is what decisions look at; the
@@ -88,6 +95,9 @@ class Watchdog:
         self.states: dict[Board, BoardState] = memory.load(cfg.state_dir, cfg.pib_network)
         self._remembered: str | None = None
         self.first_sweep = True
+        # The narrow mode cuts nothing until boot_grace has passed since this start: a cut made before a restart is
+        # not in the memory, and a board cut just then must not be cut again inside its grace.
+        self.started_at = self.clock()
         self._switches: dict[int, object] = {}
         # Deadlines for the switch to show a port off, and on again. The
         # defaults are right for real hardware; tests inject tiny ones.
@@ -226,6 +236,8 @@ class Watchdog:
         The port comes last: a silent board takes half a minute to ask, and a
         person can switch the port off meanwhile.
         """
+        if reason is Reason.NO_LINK:
+            return self.why_not_link(board)
         if reason is not None:
             seen = probe_all(self.probe, [board], 1, lambda: self._shutdown, self.wall)
             if seen and not _still_so(seen[0], reason):
@@ -243,6 +255,33 @@ class Watchdog:
                 return "the PoE fault is gone"
         elif port.detect is not PoEDetect.DELIVERING:
             return f"the port gives no power any more ({port.detect.value})"
+        if self._shutdown:
+            return "this service was asked to stop"
+        return None
+
+    def why_not_link(self, board: Board) -> str | None:
+        """The narrow mode's last look: every condition of policy.decide_link once more, the port read last."""
+        try:
+            if self.ping(board.ip):
+                return "something answers a ping at its address now"
+        except ping_mod.PingError as exc:
+            return f"the ping could not be sent ({exc})"
+        hold = self.read_root().hold
+        if hold:
+            return hold
+        sw = self.switch(board.switch)
+        poe = next((p for p in sw.get_poe() if p.port == board.port), None)
+        link = next((p for p in sw.get_ports() if p.port == board.port), None)
+        if poe is None or link is None:
+            return "the switch does not list the port"
+        if not poe.admin_enabled:
+            return "somebody switched the port off"
+        if not link.admin_enabled:
+            return "somebody switched the port's link off"
+        if poe.detect is not PoEDetect.DELIVERING:
+            return f"the port gives no power any more ({poe.detect.value})"
+        if link.oper_status != 2:
+            return f"the switch does not report its link down now (ifOperStatus {link.oper_status})"
         if self._shutdown:
             return "this service was asked to stop"
         return None
@@ -327,6 +366,8 @@ class Watchdog:
     def sweep(self, dry_run: bool = False) -> Decision:
         """Look at every port, decide, and act. A dry run writes nothing,
         neither to a switch nor to the memory."""
+        if self.cfg.mode == "link":
+            return self.sweep_link(dry_run)
         self.switch_on_what_was_left_off(dry_run)
         if not dry_run:
             # The first time this always writes, so a directory that cannot be
@@ -361,6 +402,74 @@ class Watchdog:
             self.remember()
             self.run_cycles(decision)
         return decision
+
+    def sweep_link(self, dry_run: bool = False) -> Decision:
+        """One sweep of the narrow mode (policy.decide_link). It logs in nowhere, clears no PoE fault, and cuts only a
+        port that draws power with no link and answers no ping, two sweeps in a row."""
+        self.switch_on_what_was_left_off(dry_run)
+        if not dry_run:
+            self.remember()
+        snapshots, switch_errors = self.scan()
+        answers: dict[Board, bool | str] = {}
+        for snap in snapshots:
+            if link_dead(snap):
+                try:
+                    answers[snap.board] = self.ping(snap.board.ip)
+                except ping_mod.PingError as exc:
+                    answers[snap.board] = str(exc)
+        if self._shutdown:
+            return Decision()
+        seen = decide_link(
+            snapshots, answers, self.states, self.cfg, self.clock(),
+            self.first_sweep or self.clock() - self.started_at < self.cfg.boot_grace, root=self.read_root(),
+        )
+        self.first_sweep = False
+        unhealthy = seen.unhealthy
+        if unhealthy and switch_errors:
+            unhealthy = f"{unhealthy} ({switch_errors} switch(es) unreadable)"
+        self.log_link_sweep(seen, snapshots)
+        decision = Decision(
+            cycles=seen.cycles, waiting=seen.waiting, attention=seen.attention, hold=seen.hold,
+            hold_alarm=seen.hold_alarm, breaker_tripped=seen.breaker_tripped, unhealthy=unhealthy,
+            occupied=seen.delivering,
+        )
+        if dry_run:
+            for board, reason in decision.cycles:
+                log.warning("%s would cycle PoE: %s", board, reason.value)
+        else:
+            self.remember()
+            self.run_cycles(decision)
+        return decision
+
+    def log_link_sweep(self, seen: LinkDecision, snapshots: list[PortSnapshot]) -> None:
+        """Every sweep: one summary line, and each port that meets the conditions, by name."""
+        no_link = sum(1 for s in snapshots if s.delivering and s.link_up is False)
+        log.info(
+            "sweep (link): ports=%d delivering=%d no_link=%d dead=%d unknown=%d cycling=%d waiting=%d%s%s",
+            len(snapshots), seen.delivering, no_link, len(seen.dead), len(seen.unknown), len(seen.cycles),
+            len(seen.waiting), " HOLD" if seen.hold else "", " BREAKER" if seen.breaker_tripped else "",
+        )
+        for board, sweeps in seen.dead:
+            log.warning(
+                "%s draws power, has no link and answers no ping (%d sweep(s) in a row, cycles at %d)",
+                board, sweeps, self.cfg.fail_threshold,
+            )
+        for board, why in seen.unknown:
+            log.warning("%s %s", board, why)
+        if seen.hold:
+            log.log(logging.ERROR if seen.hold_alarm else logging.WARNING, "restarting nothing: %s", seen.hold)
+        if seen.breaker_tripped:
+            log.error(
+                "breaker: %d of %d powered ports have no link at once; cycling nothing. Suspect the switch or its "
+                "power, not the boards.", len(seen.dead), seen.delivering,
+            )
+        for board, why in seen.attention:
+            log.error("%s %s", board, why)
+        for board, reason in seen.waiting:
+            log.warning(
+                "%s waits for a later sweep (%s): %d power cycles are enough for one",
+                board, reason.value, self.cfg.max_cycles_per_sweep,
+            )
 
     def log_sweep(
         self,
@@ -567,11 +676,11 @@ class Watchdog:
         """
         self.stop_on_signals()
         log.info(
-            "fleet watchdog starting: interval=%.0fs threshold=%d "
+            "fleet watchdog starting: mode=%s interval=%.0fs threshold=%d "
             "cycles=%d camera-threshold=%d camera-cycles=%d off=%.0fs "
             "exit-after=%d unhealthy sweeps; "
             "the first sweep only observes",
-            self.cfg.interval, self.cfg.fail_threshold, self.cfg.max_recovery_attempts,
+            self.cfg.mode, self.cfg.interval, self.cfg.fail_threshold, self.cfg.max_recovery_attempts,
             self.cfg.camera_fail_threshold, self.cfg.max_camera_cycles,
             self.cfg.poe_off_seconds,
             self.cfg.unhealthy_exit_after,

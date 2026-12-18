@@ -46,7 +46,7 @@ def build(tmp_path):
 
     def make(switch, probe=None, **settings):
         cfg = WatchdogConfig(
-            switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh",
+            mode="ssh", switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh",
             state_dir=str(tmp_path), nfs_root=str(tmp_path / "root"), **settings,
         )
         wd = FakeSwitchWatchdog(
@@ -476,7 +476,7 @@ def test_nothing_but_a_dry_run_goes_beside_a_running_service(tmp_path, monkeypat
     config = tmp_path / "watchdog.yml"
     config.write_text(
         "switches_config: /s\npib_network: '10.21'\nssh_key: /k\n"
-        f"known_hosts: /kh\nstate_dir: {tmp_path}\nnfs_root: {tmp_path}/root\n"
+        f"known_hosts: /kh\nstate_dir: {tmp_path}\nnfs_root: {tmp_path}/root\nmode: ssh\n"
     )
     with memory.exclusive(str(tmp_path)):
         with pytest.raises(SystemExit, match="already running"):

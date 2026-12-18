@@ -14,7 +14,7 @@ NOW = 1_000_000.0
 
 def cfg(**overrides):
     base = WatchdogConfig(
-        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs"
+        mode="ssh", switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs"
     )
     return dataclasses.replace(base, **overrides)
 

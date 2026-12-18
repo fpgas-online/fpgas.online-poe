@@ -25,7 +25,7 @@ from fleet_watchdog.switches import make_board
 
 def cfg(**kw):
     base = dict(
-        switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
+        mode="ssh", switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
     )
     base.update(kw)
     return WatchdogConfig(**base)
