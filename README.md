@@ -232,8 +232,38 @@ FPGAS_SWITCH_COMMUNITY=public fpgas-switch-setup \
 Restarts boards that do not work, by a power cycle (off, 30 seconds, on) at the switch port. It never restarts a
 board that works: putting devices back to their default state is not its job.
 
-Every `interval` seconds it looks at every access port that delivers PoE, logs in to the board by ssh, and reads the
-board's uptime and the state of its `fpgas-cam.service`.
+### The narrow mode (`mode: link`, the default)
+
+It power-cycles a port only when all of these hold for `fail_threshold` sweeps in a row (2 by default, `interval`
+300 seconds apart):
+
+- the switch reads the port's link **down**;
+- the port's PoE is **delivering**: something draws power. The Pi 3B+ that hang in their boot firmware draw about
+  1.9 W with no link;
+- nothing answers one **ping** at the port's address within two seconds;
+- nobody switched the port's power or its link off.
+
+A visitor reaches a board only over its link, so no visitor can be on a board that this mode cuts. The mode therefore
+needs to know nothing about claims or sessions. It logs in nowhere and does not look at the camera, so a board whose link
+is up is never cut, whatever runs on it. A port whose link is down and draws no power (an empty socket, a board that is
+off) is never cut either.
+
+The limits below apply to it as well: at most `max_recovery_attempts` cycles for each port, given back when its link
+comes up; never a second cycle within `boot_grace`; at most `max_cycles_per_sweep` cycles in one sweep; nothing while
+the boards' root is updated, nor for `root_update_hold` after; no cycle in the first sweep after a start. Its own
+breaker counts more than `breaker_fraction` of the powered ports without a link at once (and at least
+`breaker_min_failures`) as a fault of the switch, not of the boards. A ping that cannot be sent at all (a missing
+program, no permission) leaves the port unjudged, with a warning every sweep. Right before the cut it looks once
+more: the ping first, then the port, so an "off" by a person made meanwhile is obeyed. This mode clears no PoE fault.
+
+`ssh_key` and `known_hosts` are still required in the file, but this mode does not use them.
+
+### The wider rules (`mode: ssh`)
+
+Only where a site sets `mode: ssh`. These rules can cut a board that somebody is using: a board whose ssh server stops
+answering, or whose camera sends no video, is cut even though its link is up. Every `interval` seconds the service
+looks at every access port that delivers PoE, logs in to the board by ssh, and reads the board's uptime and the state
+of its `fpgas-cam.service`.
 
 | What it finds | What it does |
 |---------------|--------------|
