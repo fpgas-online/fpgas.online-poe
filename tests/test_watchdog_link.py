@@ -325,3 +325,50 @@ def test_a_ping_program_that_cannot_run_is_an_error_not_an_absent_board():
         raise FileNotFoundError("ping")
     with pytest.raises(ping_mod.PingError):
         ping_mod.answers("10.21.2.11", run=missing)
+
+
+def test_each_condition_alone_keeps_a_port_from_being_counted():
+    """Each condition by itself, so that none of them stands only because another one happens to cover it."""
+    cases = {
+        "a person switched its power off (the switch still says delivering)": snap(HUNG, admin=False),
+        "a person switched its link off": snap(HUNG, link_enabled=False),
+        "its link is up": snap(HUNG, link_up=True),
+        "nothing draws power": snap(HUNG, detect=PoEDetect.SEARCHING),
+        "the link was not read": snap(HUNG, link_up=None),
+    }
+    for why, port in cases.items():
+        states = {HUNG: BoardState(consecutive_failures=5)}
+        d = decide_link([port, *ALIVE], {HUNG: False}, states, CFG, 0.0, False, Root())
+        assert d.cycles == () and states[HUNG].consecutive_failures == 0, why
+    states = {HUNG: BoardState(consecutive_failures=5)}
+    d = decide_link([snap(HUNG), *ALIVE], {HUNG: True}, states, CFG, 0.0, False, Root())
+    assert d.cycles == () and states[HUNG].consecutive_failures == 0, "something answers a ping"
+
+
+class LateSwitch(Switch):
+    """A switch that reads a port off at once, but still says it delivers: the two are separate readings."""
+
+    def get_poe(self):
+        rows = super().get_poe()
+        for row in rows:
+            if not row.admin_enabled and row.port != PERSON_OFF.port:
+                row.detect = PoEDetect.DELIVERING
+        return rows
+
+
+def test_the_last_look_obeys_a_persons_off_even_while_the_switch_still_says_delivering(make):
+    sw, ping = LateSwitch(), Ping()
+    wd = make(sw, ping)
+    sweeps(wd)
+    ping.during = lambda ip: sw.set_poe(HUNG.port, False) if ip == HUNG.ip and wd.states[HUNG].consecutive_failures >= 2 else None
+    sweeps(wd)
+    assert sw.writes(HUNG) == [False]
+
+
+def test_the_last_look_leaves_a_port_that_answers_a_ping_by_now(make):
+    sw, ping = Switch(), Ping()
+    wd = make(sw, ping)
+    sweeps(wd)
+    ping.during = lambda ip: ping.answering.add(HUNG.ip) if ip == HUNG.ip and wd.states[HUNG].consecutive_failures >= 2 else None
+    sweeps(wd)
+    assert sw.writes(HUNG) == []
