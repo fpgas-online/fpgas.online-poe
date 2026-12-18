@@ -60,6 +60,10 @@ _DEFAULTS: dict[str, object] = {
     # Seconds after an update of the boards' root in which no board is
     # restarted: they reboot themselves then, one by one.
     "root_update_hold": 3600.0,
+    # The narrow mode cuts only a port whose link this service saw up within this many seconds: a board that was up
+    # and did not come back. One dead for longer is a person's job. Longer than a root deploy's wave of reboots plus
+    # the time to give a port up (max_recovery_attempts cycles).
+    "link_seen_window": 86400.0,
 }
 
 MODES = ("link", "ssh")
@@ -104,6 +108,7 @@ class WatchdogConfig:
     max_camera_cycles: int = 2
     max_cycles_per_sweep: int = 4
     root_update_hold: float = 3600.0
+    link_seen_window: float = 86400.0
     exclude: Mapping[int, frozenset[int]] = field(default_factory=dict)
 
 

@@ -23,6 +23,10 @@ from fleet_watchdog.service import Watchdog
 from fleet_watchdog.switches import PortSnapshot, make_board
 
 HUNG, HUNG2, EMPTY, WORKING, PERSON_OFF, LINK_OFF = (make_board(2, p, "10.21") for p in (11, 13, 37, 2, 12, 25))
+# As read at 13:00 the same day: port 14 drawing 1.9 W with no link for days, and seven Orange Pi PC boards on ports
+# 18 to 24 waiting in USB FEL mode (0.6 to 1.3 W, no link) for days. No link of theirs was seen up.
+LONG_DEAD = make_board(2, 14, "10.21")
+IN_FEL = [make_board(2, p, "10.21") for p in range(18, 25)]
 
 
 class Switch:
@@ -32,9 +36,11 @@ class Switch:
         self.detect = {
             HUNG.port: PoEDetect.DELIVERING, HUNG2.port: PoEDetect.DELIVERING, EMPTY.port: PoEDetect.SEARCHING,
             WORKING.port: PoEDetect.DELIVERING, PERSON_OFF.port: PoEDetect.DELIVERING,
-            LINK_OFF.port: PoEDetect.DELIVERING,
+            LINK_OFF.port: PoEDetect.DELIVERING, LONG_DEAD.port: PoEDetect.DELIVERING,
+            **{board.port: PoEDetect.DELIVERING for board in IN_FEL},
         }
-        self.watts = {HUNG.port: 1900, HUNG2.port: 1900, WORKING.port: 4500, LINK_OFF.port: 3000}
+        self.watts = {HUNG.port: 1900, HUNG2.port: 1900, WORKING.port: 4500, LINK_OFF.port: 3000, LONG_DEAD.port: 1900,
+                      **{board.port: 1200 for board in IN_FEL}}
         self.link_up = {WORKING.port}
         self.off = {PERSON_OFF.port}
         self.link_off = {LINK_OFF.port}
@@ -122,9 +128,12 @@ def make(tmp_path):
         )
         wd = Service(
             cfg, sw or Switch(), probe=no_login, ping=ping or Ping(), sleep=lambda s: None,
-            clock=lambda: now[0], poe_timeouts=PoeCycleTimeouts(0.0, 0.0, 0.0),
+            clock=lambda: now[0], wall=lambda: now[0], poe_timeouts=PoeCycleTimeouts(0.0, 0.0, 0.0),
         )
         wd.now = now
+        # The two hung Pis were up ten minutes before (they hung at a restart). Nothing else was seen up yet.
+        for board in (HUNG, HUNG2):
+            wd.states.setdefault(board, BoardState()).link_up_at = int(now[0]) - 600
         return wd
 
     return build
@@ -162,7 +171,7 @@ def test_the_two_hung_pis_are_cut_at_the_second_sweep_and_nothing_else_is_touche
     assert {board for board, _ in second.cycles} == {HUNG, HUNG2}
     assert all(reason is Reason.NO_LINK for _, reason in second.cycles)
     assert sw.writes(HUNG) == [False, True] and sw.writes(HUNG2) == [False, True]
-    for board in (EMPTY, WORKING, PERSON_OFF, LINK_OFF):
+    for board in (EMPTY, WORKING, PERSON_OFF, LINK_OFF, LONG_DEAD, *IN_FEL):
         assert sw.writes(board) == []
     # Only the two ports with power and no link are pinged: never a board whose link is up.
     assert set(ping.asked) == {HUNG.ip, HUNG2.ip}
@@ -299,7 +308,7 @@ def test_the_cap_then_it_is_given_up_until_its_link_comes_up(make, caplog):
     assert sw.writes(HUNG) == [False, True] * 5
     assert any("given up until its link comes up" in r.message for r in caplog.records)
     sw.link_up.add(HUNG.port)
-    sweeps(wd)
+    sweeps(wd, 2)  # up at two sweeps in a row: it came up
     assert wd.states[HUNG].unanswered_cycles == 0
     sw.link_up.discard(HUNG.port)
     sweeps(wd, 2)
@@ -309,7 +318,7 @@ def test_the_cap_then_it_is_given_up_until_its_link_comes_up(make, caplog):
 def test_the_first_sweep_after_a_start_cuts_nothing(make):
     sw = Switch()
     wd = make(sw)
-    wd.states[HUNG] = BoardState(consecutive_failures=9)
+    wd.states[HUNG] = BoardState(consecutive_failures=9, link_up_at=int(wd.now[0]) - 600)
     sweeps(wd)
     assert sw.log == []
 
@@ -340,36 +349,36 @@ ALIVE = [snap(make_board(2, p, "10.21"), link_up=True) for p in range(1, 9)]
 def test_nothing_while_the_root_is_updated_and_the_count_starts_again():
     states = {}
     for _ in range(3):
-        d = decide_link([snap(HUNG), *ALIVE], {HUNG: False}, states, CFG, 0.0, False, Root(hold="the root is updated"))
+        d = decide_link([snap(HUNG), *ALIVE], {HUNG: False}, states, CFG, 0.0, False, Root(hold="the root is updated"), wall=0.0)
         assert d.cycles == () and d.hold
     assert states[HUNG].consecutive_failures == 0
 
 
 def test_most_powered_ports_without_a_link_at_once_is_the_switch():
     dead = [snap(make_board(2, p, "10.21")) for p in range(20, 26)]
-    states = {s.board: BoardState(consecutive_failures=5) for s in dead}
-    d = decide_link([*dead, *ALIVE[:2]], {s.board: False for s in dead}, states, CFG, 0.0, False, Root())
+    states = {s.board: BoardState(consecutive_failures=5, link_up_at=0) for s in dead}
+    d = decide_link([*dead, *ALIVE[:2]], {s.board: False for s in dead}, states, CFG, 0.0, False, Root(), wall=0.0)
     assert d.breaker_tripped and d.cycles == ()
 
 
 def test_most_powered_ports_of_one_switch_without_a_link_is_that_switch():
     dead = [snap(make_board(3, p, "10.21")) for p in range(1, 5)]
     elsewhere = [snap(make_board(2, p, "10.21"), link_up=True) for p in range(1, 21)]
-    states = {s.board: BoardState(consecutive_failures=5) for s in dead}
-    d = decide_link([*dead, *elsewhere], {s.board: False for s in dead}, states, CFG, 0.0, False, Root())
+    states = {s.board: BoardState(consecutive_failures=5, link_up_at=0) for s in dead}
+    d = decide_link([*dead, *elsewhere], {s.board: False for s in dead}, states, CFG, 0.0, False, Root(), wall=0.0)
     assert d.breaker_tripped and d.cycles == ()
 
 
 def test_at_most_max_cycles_per_sweep():
     dead = [snap(make_board(2, p, "10.21")) for p in range(20, 26)]
     many = [snap(make_board(2, p, "10.21"), link_up=True) for p in range(1, 19)]
-    states = {s.board: BoardState(consecutive_failures=5) for s in dead}
-    d = decide_link([*dead, *many], {s.board: False for s in dead}, states, CFG, 0.0, False, Root())
+    states = {s.board: BoardState(consecutive_failures=5, link_up_at=0) for s in dead}
+    d = decide_link([*dead, *many], {s.board: False for s in dead}, states, CFG, 0.0, False, Root(), wall=0.0)
     assert len(d.cycles) == CFG.max_cycles_per_sweep and len(d.waiting) == 6 - CFG.max_cycles_per_sweep
 
 
 def test_no_switch_answers_is_unhealthy():
-    assert decide_link([], {}, {}, CFG, 0.0, False, Root()).unhealthy
+    assert decide_link([], {}, {}, CFG, 0.0, False, Root(), wall=0.0).unhealthy
 
 
 # -- the ping -----------------------------------------------------------------
@@ -402,11 +411,11 @@ def test_each_condition_alone_keeps_a_port_from_being_counted():
         "the link was not read": snap(HUNG, link_up=None),
     }
     for why, port in cases.items():
-        states = {HUNG: BoardState(consecutive_failures=5)}
-        d = decide_link([port, *ALIVE], {HUNG: False}, states, CFG, 0.0, False, Root())
+        states = {HUNG: BoardState(consecutive_failures=5, link_up_at=0)}
+        d = decide_link([port, *ALIVE], {HUNG: False}, states, CFG, 0.0, False, Root(), wall=0.0)
         assert d.cycles == () and states[HUNG].consecutive_failures == 0, why
-    states = {HUNG: BoardState(consecutive_failures=5)}
-    d = decide_link([snap(HUNG), *ALIVE], {HUNG: True}, states, CFG, 0.0, False, Root())
+    states = {HUNG: BoardState(consecutive_failures=5, link_up_at=0)}
+    d = decide_link([snap(HUNG), *ALIVE], {HUNG: True}, states, CFG, 0.0, False, Root(), wall=0.0)
     assert d.cycles == () and states[HUNG].consecutive_failures == 0, "something answers a ping"
 
 
@@ -437,3 +446,78 @@ def test_the_last_look_leaves_a_port_that_answers_a_ping_by_now(make):
     ping.during = lambda ip: ping.answering.add(HUNG.ip) if ip == HUNG.ip and wd.states[HUNG].consecutive_failures >= 2 else None
     sweeps(wd)
     assert sw.writes(HUNG) == []
+
+
+
+# -- only a board that was up and did not come back ------------------------------
+
+def test_ports_whose_link_was_never_seen_up_are_never_cut_nor_pinged(make, caplog):
+    """Port 14 and the seven Orange Pis in FEL: power, no link, for days. A person's job, not this service's."""
+    sw, ping = Switch(), Ping()
+    wd = make(sw, ping)
+    with caplog.at_level(logging.INFO, logger="fleet_watchdog"):
+        sweeps(wd, 30)
+    for board in (LONG_DEAD, *IN_FEL):
+        assert sw.writes(board) == [] and board.ip not in ping.asked
+    assert any("pi-sw2-p14" in r.message and "last seen up never" in r.message for r in caplog.records)
+
+
+def test_a_first_start_with_no_memory_cuts_nothing_until_it_has_seen_a_link_up(make):
+    sw, ping = Switch(), Ping()
+    wd = make(sw, ping)
+    for board in (HUNG, HUNG2):
+        wd.states[board].link_up_at = None
+    sweeps(wd, 20)
+    assert sw.log == [] and ping.asked == []
+
+
+def test_a_board_seen_up_by_this_service_that_then_hangs_is_cut(make):
+    sw, ping = Switch(), Ping()
+    sw.link_up.add(LONG_DEAD.port)
+    wd = make(sw, ping)
+    sweeps(wd)  # up: seen
+    sw.link_up.discard(LONG_DEAD.port)  # a restart; it hangs in its boot firmware
+    sweeps(wd, 3)
+    assert sw.writes(LONG_DEAD)[:2] == [False, True]
+
+
+@pytest.mark.parametrize(("hours_ago", "cut"), [(23.9, True), (24.1, False)])
+def test_the_window_is_link_seen_window(make, hours_ago, cut):
+    sw = Switch()
+    wd = make(sw)
+    wd.states[HUNG].link_up_at = int(wd.now[0] - hours_ago * 3600)
+    sweeps(wd, 2)
+    assert (sw.writes(HUNG) == [False, True]) is cut
+
+
+def test_a_port_left_off_once_the_window_has_passed(make):
+    """A board cut, given up, and dead longer than the window is no longer looked at: a person's job."""
+    sw = Switch()
+    wd = make(sw, max_recovery_attempts=2, boot_grace=0.0, link_seen_window=3600.0)
+    sweeps(wd, 40, step=300.0)
+    assert sw.writes(HUNG) == [False, True] * 2
+
+
+def test_the_time_a_link_was_seen_up_survives_a_restart(make):
+    sw = Switch()
+    sw.link_up.add(LONG_DEAD.port)
+    wd = make(sw)
+    sweeps(wd)
+    sw.link_up.discard(LONG_DEAD.port)
+    again = make(sw)  # a new process, reading ports.json
+    again.now[0] += 60
+    assert again.states[LONG_DEAD].link_up_at is not None
+    sweeps(again, 3)
+    assert sw.writes(LONG_DEAD)[:2] == [False, True]
+
+
+def test_a_link_up_at_one_sweep_only_does_not_give_the_cap_back(make):
+    """A flapping link (acorn-hawthorn's host has a bad one): seen up at single sweeps, down between."""
+    sw = Switch()
+    wd = make(sw, max_recovery_attempts=2, boot_grace=0.0)
+    for _ in range(10):
+        sweeps(wd, 3)
+        sw.link_up.add(HUNG.port)
+        sweeps(wd)
+        sw.link_up.discard(HUNG.port)
+    assert sw.writes(HUNG) == [False, True] * 2
