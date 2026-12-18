@@ -95,6 +95,9 @@ class Watchdog:
         self.states: dict[Board, BoardState] = memory.load(cfg.state_dir, cfg.pib_network)
         self._remembered: str | None = None
         self.first_sweep = True
+        # The narrow mode cuts nothing until boot_grace has passed since this start: a cut made before a restart is
+        # not in the memory, and a board cut just then must not be cut again inside its grace.
+        self.started_at = self.clock()
         self._switches: dict[int, object] = {}
         # Deadlines for the switch to show a port off, and on again. The
         # defaults are right for real hardware; tests inject tiny ones.
@@ -277,8 +280,8 @@ class Watchdog:
             return "somebody switched the port's link off"
         if poe.detect is not PoEDetect.DELIVERING:
             return f"the port gives no power any more ({poe.detect.value})"
-        if link.link_up:
-            return "its link is up now"
+        if link.oper_status != 2:
+            return f"the switch does not report its link down now (ifOperStatus {link.oper_status})"
         if self._shutdown:
             return "this service was asked to stop"
         return None
@@ -417,7 +420,8 @@ class Watchdog:
         if self._shutdown:
             return Decision()
         seen = decide_link(
-            snapshots, answers, self.states, self.cfg, self.clock(), self.first_sweep, root=self.read_root(),
+            snapshots, answers, self.states, self.cfg, self.clock(),
+            self.first_sweep or self.clock() - self.started_at < self.cfg.boot_grace, root=self.read_root(),
         )
         self.first_sweep = False
         unhealthy = seen.unhealthy

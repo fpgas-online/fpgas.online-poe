@@ -237,7 +237,8 @@ board that works: putting devices back to their default state is not its job.
 It power-cycles a port only when all of these hold for `fail_threshold` sweeps in a row (2 by default, `interval`
 300 seconds apart):
 
-- the switch reads the port's link **down**;
+- the switch reports the port's link **down** (ifOperStatus 2). Any other state (testing, unknown, dormant,
+  notPresent, lowerLayerDown) or no reading leaves the port unjudged, with a warning every sweep;
 - the port's PoE is **delivering**: something draws power. The Pi 3B+ that hang in their boot firmware draw about
   1.9 W with no link;
 - nothing answers one **ping** at the port's address within two seconds;
@@ -249,10 +250,11 @@ is up is never cut, whatever runs on it. A port whose link is down and draws no 
 off) is never cut either.
 
 The limits below apply to it as well: at most `max_recovery_attempts` cycles for each port, given back when its link
-comes up; never a second cycle within `boot_grace`; at most `max_cycles_per_sweep` cycles in one sweep; nothing while
+comes up after `boot_grace`; never a second cycle within `boot_grace`, and no cycle in the first `boot_grace` after a
+start (the time of a cycle is not kept across a restart); at most `max_cycles_per_sweep` cycles in one sweep; nothing while
 the boards' root is updated, nor for `root_update_hold` after; no cycle in the first sweep after a start. Its own
-breaker counts more than `breaker_fraction` of the powered ports without a link at once (and at least
-`breaker_min_failures`) as a fault of the switch, not of the boards. A ping that cannot be sent at all (a missing
+breaker counts more than `breaker_fraction` of the powered ports without a link at once, on all switches or on any
+one (and at least `breaker_min_failures`), as a fault of the switch, not of the boards. A ping that cannot be sent at all (a missing
 program, no permission) leaves the port unjudged, with a warning every sweep. Right before the cut it looks once
 more: the ping first, then the port, so an "off" by a person made meanwhile is obeyed. This mode clears no PoE fault.
 

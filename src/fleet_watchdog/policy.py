@@ -543,9 +543,15 @@ def decide_link(
             state.consecutive_failures = 0
             continue
         if snap.link_up:
-            # It came up: the next fault has the whole budget again.
+            # It came up: the next fault has the whole budget again. Not while it is still booting from our cut: a
+            # link that comes up for a moment and goes again in a netboot is not a board that came up.
             state.consecutive_failures = 0
-            state.unanswered_cycles = 0
+            if not _in_boot_grace(state, cfg, now):
+                state.unanswered_cycles = 0
+            continue
+        if snap.link_up is None and snap.delivering and not snap.powered_off and snap.link_enabled:
+            unknown.append((snap.board, "the switch reports its link neither up nor down; not judged"))
+            state.consecutive_failures = 0
             continue
         if not link_dead(snap):
             state.consecutive_failures = 0
@@ -572,8 +578,10 @@ def decide_link(
         for board in dead:
             states[board].consecutive_failures = 0
         return replace(seen, hold=root.hold, hold_alarm=root.alarm)
-    if _mostly_failing(len(dead), seen.delivering, cfg):
-        # Most powered ports without a link at once is a switch, its firmware or the power, not the boards.
+    powered = [s.board for s in snapshots if s.delivering]
+    if _mostly_failing(len(dead), seen.delivering, cfg) or _switches_failing(dead, powered, cfg, "no link"):
+        # Most powered ports without a link at once, on all switches or on one, is a switch, its firmware or the
+        # power, not the boards.
         for board in dead:
             states[board].consecutive_failures = 0
         return replace(seen, breaker_tripped=True)

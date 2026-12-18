@@ -38,6 +38,7 @@ class Switch:
         self.link_up = {WORKING.port}
         self.off = {PERSON_OFF.port}
         self.link_off = {LINK_OFF.port}
+        self.oper = {}  # ifOperStatus other than up (1) or down (2), by port; None: no row
         self.log = []
 
     def set_poe(self, port, on):
@@ -56,7 +57,11 @@ class Switch:
 
     def get_ports(self):
         return [
-            SimpleNamespace(port=port, admin_enabled=port not in self.link_off, link_up=port in self.link_up)
+            SimpleNamespace(
+                port=port, admin_enabled=port not in self.link_off,
+                link_up=port in self.link_up,  # as the library: oper_status == 1
+                oper_status=self.oper.get(port, 1 if port in self.link_up else 2),
+            )
             for port in self.detect
         ]
 
@@ -226,12 +231,64 @@ def test_a_board_whose_link_came_up_by_the_last_look_is_left_alone(make):
 def test_never_a_second_cut_inside_the_boot_grace(make):
     sw = Switch()
     wd = make(sw, boot_grace=900.0)
-    sweeps(wd, 2)
+    sweeps(wd, 3)  # 0, 300, 600 s after the start: inside the grace from the start, so nothing
+    assert sw.writes(HUNG) == []
+    sweeps(wd)  # 900 s
     assert sw.writes(HUNG) == [False, True]
-    sweeps(wd, 3)  # 900 s at 300 s a sweep: still inside the grace
+    sweeps(wd, 3)  # 900 s at 300 s a sweep: still inside the grace of that cut
     assert sw.writes(HUNG) == [False, True]
     sweeps(wd, 2)  # then two sweeps in a row again
     assert sw.writes(HUNG) == [False, True, False, True]
+
+
+def test_a_restart_just_after_a_cut_does_not_cut_again_inside_the_grace(make):
+    """The time of a cut is not in the memory, so a new start waits boot_grace before it cuts anything."""
+    sw = Switch()
+    wd = make(sw, boot_grace=900.0)
+    wd.first_sweep = False
+    wd.started_at -= 900.0
+    sweeps(wd, 2)
+    assert sw.writes(HUNG) == [False, True]
+    again = make(sw, boot_grace=900.0)  # restarted 60 s after the cut
+    again.now[0] += 60
+    sweeps(again, 3)
+    assert sw.writes(HUNG) == [False, True]
+    sweeps(again, 2)
+    assert sw.writes(HUNG)[2:] == [False, True]
+
+
+@pytest.mark.parametrize("oper", [3, 4, 5, 6, 7, None])
+def test_a_link_the_switch_reports_neither_up_nor_down_is_never_cut(make, oper, caplog):
+    """Testing, unknown, dormant, notPresent, lowerLayerDown, or no row: not a reading of "down"."""
+    sw = Switch()
+    sw.oper[HUNG.port] = oper
+    wd = make(sw)
+    with caplog.at_level(logging.WARNING, logger="fleet_watchdog"):
+        sweeps(wd, 5)
+    assert sw.writes(HUNG) == [] and sw.writes(HUNG2)[:2] == [False, True]
+    assert any("neither up nor down" in r.message for r in caplog.records)
+
+
+def test_the_last_look_wants_the_link_reported_down_not_just_not_up(make):
+    sw, ping = Switch(), Ping()
+    wd = make(sw, ping)
+    sweeps(wd)
+    ping.during = lambda ip: sw.oper.__setitem__(HUNG.port, 4) if wd.states[HUNG].consecutive_failures >= 2 else None
+    sweeps(wd)
+    assert sw.writes(HUNG) == []
+
+
+def test_a_link_that_comes_up_for_a_moment_while_booting_does_not_give_the_cap_back(make):
+    sw = Switch()
+    wd = make(sw, boot_grace=600.0)
+    wd.first_sweep = False
+    wd.started_at -= 600.0
+    sweeps(wd, 2)
+    assert sw.writes(HUNG) == [False, True] and wd.states[HUNG].unanswered_cycles == 1
+    sw.link_up.add(HUNG.port)  # up for one sweep inside the grace, then down again
+    sweeps(wd)
+    sw.link_up.discard(HUNG.port)
+    assert wd.states[HUNG].unanswered_cycles == 1
 
 
 def test_the_cap_then_it_is_given_up_until_its_link_comes_up(make, caplog):
@@ -292,6 +349,14 @@ def test_most_powered_ports_without_a_link_at_once_is_the_switch():
     dead = [snap(make_board(2, p, "10.21")) for p in range(20, 26)]
     states = {s.board: BoardState(consecutive_failures=5) for s in dead}
     d = decide_link([*dead, *ALIVE[:2]], {s.board: False for s in dead}, states, CFG, 0.0, False, Root())
+    assert d.breaker_tripped and d.cycles == ()
+
+
+def test_most_powered_ports_of_one_switch_without_a_link_is_that_switch():
+    dead = [snap(make_board(3, p, "10.21")) for p in range(1, 5)]
+    elsewhere = [snap(make_board(2, p, "10.21"), link_up=True) for p in range(1, 21)]
+    states = {s.board: BoardState(consecutive_failures=5) for s in dead}
+    d = decide_link([*dead, *elsewhere], {s.board: False for s in dead}, states, CFG, 0.0, False, Root())
     assert d.breaker_tripped and d.cycles == ()
 
 

@@ -27,6 +27,11 @@ class Board:
         return f"sw{self.switch}/p{self.port} {self.hostname} {self.ip}"
 
 
+# IF-MIB ifOperStatus (RFC 2863): only these two are a reading of the link; the library's own `link_up` folds every
+# other state into False.
+LINK_STATES = {1: True, 2: False}
+
+
 @dataclass(frozen=True)
 class PortSnapshot:
     """One access port's state, as read in a single sweep.
@@ -44,7 +49,9 @@ class PortSnapshot:
     # The port's link (ifAdminStatus), switched apart from its PoE.
     link_enabled: bool
     power_mw: int | None
-    # Whether the port has a link now (ifOperStatus), as the switch reads it. None: not read.
+    # The port's link now, as the switch reports it (ifOperStatus): True up (1), False down (2). None for anything
+    # else: testing, unknown, dormant, notPresent, lowerLayerDown, or no ifOperStatus row for the port. The narrow
+    # mode cuts only a port the switch reports down, so None is never taken for down.
     link_up: bool | None = None
 
     @property
@@ -146,7 +153,7 @@ def scan_ports(
             admin_enabled=status.admin_enabled,
             link_enabled=ports[status.port].admin_enabled,
             power_mw=status.power_mw,
-            link_up=ports[status.port].link_up,
+            link_up=LINK_STATES.get(ports[status.port].oper_status),
         )
         for status in sw.get_poe()
         if 1 <= status.port <= spec.access_ports and status.port not in skip
