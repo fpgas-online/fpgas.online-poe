@@ -84,7 +84,8 @@ def test_a_directory_that_is_not_there_cannot_be_written(tmp_path):
     "null",
     "\xff",
     json.dumps({"ports": []}),
-    json.dumps({"version": 2, "ports": []}),
+    json.dumps({"version": 3, "ports": []}),
+    json.dumps({"version": 2, "ports": [entry()]}),  # version 2 needs link_up_at
     json.dumps({"version": 1}),
     json.dumps({"version": 1, "ports": {}}),
     json.dumps({"version": 1, "ports": ["sw2/p44"]}),
@@ -120,3 +121,21 @@ def test_only_one_service_at_a_time_has_the_memory(tmp_path):
                 pass
     with memory.exclusive(str(tmp_path)):
         pass
+
+
+def test_when_a_link_was_last_seen_up_outlives_a_restart(tmp_path):
+    memory.save(str(tmp_path), memory.render({OURS: BoardState(link_up_at=1_800_000_000)}))
+    assert memory.load(str(tmp_path), "10.21") == {OURS: BoardState(link_up_at=1_800_000_000)}
+    assert json.loads((tmp_path / memory.FILE_NAME).read_text())["version"] == 2
+
+
+def test_a_version_1_file_is_read_as_one_in_which_no_link_was_seen_up(tmp_path):
+    (tmp_path / memory.FILE_NAME).write_text(json.dumps({"version": 1, "ports": [entry(unanswered_cycles=2)]}))
+    assert memory.load(str(tmp_path), "10.21") == {OURS: BoardState(answered=True, unanswered_cycles=2)}
+
+
+@pytest.mark.parametrize("bad", [1.5, "yesterday", True, -1])
+def test_a_link_time_of_the_wrong_kind_is_refused(tmp_path, bad):
+    (tmp_path / memory.FILE_NAME).write_text(json.dumps({"version": 2, "ports": [entry(link_up_at=bad)]}))
+    with pytest.raises(MemoryUnusable):
+        memory.load(str(tmp_path), "10.21")

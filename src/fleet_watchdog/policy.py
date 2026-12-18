@@ -63,6 +63,11 @@ class BoardState:
     answered: bool = False
     # When the board there last started, as far as we know. Whole seconds since 1970.
     started: int | None = None
+    # When this service last saw the port's link up. Whole seconds since 1970. The narrow mode cuts only a port whose
+    # link it saw up within link_seen_window: a board that was up and did not come back.
+    link_up_at: int | None = None
+    # Sweeps in a row that saw the link up; not kept. The narrow mode gives the cap back at two.
+    link_up_sweeps: int = 0
     # This service switched the port off and has not yet seen it on again.
     switched_off: bool = False
     # Power cycles for not answering since the login last worked.
@@ -507,12 +512,20 @@ class LinkDecision:
     dead: tuple[tuple[Board, int], ...] = ()
     # Ports this sweep does not judge, and why: a ping that could not be sent, a PoE state the switch gave unreadably.
     unknown: tuple[tuple[Board, str], ...] = ()
+    # Ports with power and no link that are not judged because their link was not seen up lately: when it last was.
+    stale: tuple[tuple[Board, str], ...] = ()
     attention: tuple[tuple[Board, str], ...] = ()
     hold: str | None = None
     hold_alarm: bool = False
     breaker_tripped: bool = False
     delivering: int = 0
     unhealthy: str | None = None
+
+
+def seen_up_lately(state: BoardState, cfg: WatchdogConfig, wall: float) -> bool:
+    """This service saw the port's link up within cfg.link_seen_window. A time ahead of the clock (a clock set back,
+    a file written by hand) is not "lately": it would keep a long-dead port a candidate until the clock caught up."""
+    return state.link_up_at is not None and 0 <= wall - state.link_up_at <= cfg.link_seen_window
 
 
 def link_dead(snap: PortSnapshot) -> bool:
@@ -529,31 +542,54 @@ def decide_link(
     first_sweep: bool,
     root: Root,
     spent: int = 0,
+    *,
+    wall: float,
 ) -> LinkDecision:
     """Which ports to cut in the narrow mode. `answers` holds, for each port that link_dead() names, whether something
-    answered a ping at its address (True or False), or why the ping could not be sent (a string)."""
+    answered a ping at its address (True or False), or why the ping could not be sent (a string). `now` is the
+    monotonic clock of the boot grace; `wall` is seconds since 1970, for link_up_at, which outlives a restart.
+
+    A port counts only if this service saw its link up within cfg.link_seen_window: it is for a board that was up and
+    did not come back. So a fresh start, with no memory, cuts nothing until it has seen a link up; and a port that has
+    had no link for longer than the window (a board long dead, a device that never makes a link) is left to a person."""
     if not snapshots:
         return LinkDecision(unhealthy="no access port found on any switch")
     dead: list[Board] = []
     unknown: list[tuple[Board, str]] = []
+    stale: list[tuple[Board, str]] = []
     for snap in snapshots:
         state = states.setdefault(snap.board, BoardState())
         if snap.unreadable:
             unknown.append((snap.board, "PoE state unreadable (detect=unknown); not judged"))
             state.consecutive_failures = 0
+            state.link_up_sweeps = 0
             continue
         if snap.link_up:
-            # It came up: the next fault has the whole budget again. Not while it is still booting from our cut: a
-            # link that comes up for a moment and goes again in a netboot is not a board that came up.
+            state.link_up_at = int(wall)
             state.consecutive_failures = 0
-            if not _in_boot_grace(state, cfg, now):
-                state.unanswered_cycles = 0
+            # It came up: the next fault has the whole budget again. Only once its link is seen up at two sweeps in a
+            # row outside the boot grace: a link that comes up for a moment in a netboot, or flaps, is not a board
+            # that came up. A link up for seconds between two sweeps is never seen at all.
+            if _in_boot_grace(state, cfg, now):
+                state.link_up_sweeps = 0
+            else:
+                state.link_up_sweeps += 1
+                if state.link_up_sweeps >= 2:
+                    state.unanswered_cycles = 0
             continue
+        state.link_up_sweeps = 0
         if snap.link_up is None and snap.delivering and not snap.powered_off and snap.link_enabled:
             unknown.append((snap.board, "the switch reports its link neither up nor down; not judged"))
             state.consecutive_failures = 0
             continue
         if not link_dead(snap):
+            state.consecutive_failures = 0
+            continue
+        if not seen_up_lately(state, cfg, wall):
+            # Not a board that was up and did not come back: this service never saw its link up, or not within the
+            # window. A person's job. Not pinged either.
+            seen_up = "never" if state.link_up_at is None else f"{(wall - state.link_up_at) / 3600:.1f} h ago"
+            stale.append((snap.board, seen_up))
             state.consecutive_failures = 0
             continue
         answer = answers.get(snap.board, "not pinged")
@@ -572,6 +608,7 @@ def decide_link(
     seen = LinkDecision(
         dead=tuple((b, states[b].consecutive_failures) for b in dead),
         unknown=tuple(unknown),
+        stale=tuple(stale),
         delivering=sum(1 for s in snapshots if s.delivering),
     )
     if root.hold:

@@ -1,8 +1,8 @@
 """What the service keeps across a restart: one JSON file in `state_dir`.
 
-Which ports our login has worked on and when the board there last started, how
-many power cycles have been used up on each, and which ports this service has
-switched off and not yet on again. A missing file is an empty memory, as at the first start. A file
+Which ports our login has worked on and when the board there last started, when
+each port's link was last seen up, how many power cycles have been used up on
+each, and which ports this service has switched off and not yet on again. A missing file is an empty memory, as at the first start. A file
 that cannot be read or understood is an error, never an empty memory: that
 would turn every board that is dead at the moment into one that is not ours.
 """
@@ -20,12 +20,16 @@ from .switches import Board, make_board
 
 FILE_NAME = "ports.json"
 LOCK_NAME = "ports.lock"
-VERSION = 1
+VERSION = 2
+# Version 1 had no link_up_at; such a file is read as one in which no link was ever seen up.
+_READABLE = (1, 2)
 
 _FLAGS = ("answered", "switched_off")
 _COUNTS = ("unanswered_cycles", "camera_cycles", "recovery_attempts")
-_KEPT = (*_FLAGS, "started", *_COUNTS)
+_TIMES = ("started", "link_up_at")
+_KEPT = (*_FLAGS, *_TIMES, *_COUNTS)
 _KEYS = frozenset({"switch", "port", *_KEPT})
+_KEYS_1 = _KEYS - {"link_up_at"}
 
 
 class MemoryUnusable(Exception):
@@ -73,14 +77,17 @@ def load(state_dir: str, pib_network: str) -> dict[Board, BoardState]:
 
 def _parse(text: str, pib_network: str) -> dict[Board, BoardState]:
     data = json.loads(text)
-    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("ports"), list):
+    version = data.get("version") if isinstance(data, dict) else None
+    if version not in _READABLE or not isinstance(data.get("ports"), list):
         raise ValueError(f'expected {{"version": {VERSION}, "ports": [...]}}')
+    keys = _KEYS if version == VERSION else _KEYS_1
     states: dict[Board, BoardState] = {}
     for port in data["ports"]:
-        if not isinstance(port, dict) or set(port) != _KEYS:
-            raise ValueError(f"a port needs exactly the keys {sorted(_KEYS)}, got {port!r}")
+        if not isinstance(port, dict) or set(port) != keys:
+            raise ValueError(f"a port needs exactly the keys {sorted(keys)}, got {port!r}")
+        port = {"link_up_at": None, **port}
         # type(), not isinstance(): True is an int to Python.
-        numbers = ["switch", "port", *_COUNTS] + (["started"] if port["started"] is not None else [])
+        numbers = ["switch", "port", *_COUNTS] + [key for key in _TIMES if port[key] is not None]
         if any(type(port[key]) is not bool for key in _FLAGS) or any(
             type(port[key]) is not int or port[key] < 0 for key in numbers
         ):

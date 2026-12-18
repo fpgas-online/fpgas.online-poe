@@ -43,6 +43,7 @@ from .policy import (
     decide_link,
     link_dead,
     ports_to_recover,
+    seen_up_lately,
 )
 from .probe import SshProbe, probe_all
 from .root import Root, RootUnusable, read_root
@@ -410,9 +411,10 @@ class Watchdog:
         if not dry_run:
             self.remember()
         snapshots, switch_errors = self.scan()
+        wall = self.wall()
         answers: dict[Board, bool | str] = {}
         for snap in snapshots:
-            if link_dead(snap):
+            if link_dead(snap) and seen_up_lately(self.states.get(snap.board, BoardState()), self.cfg, wall):
                 try:
                     answers[snap.board] = self.ping(snap.board.ip)
                 except ping_mod.PingError as exc:
@@ -422,6 +424,7 @@ class Watchdog:
         seen = decide_link(
             snapshots, answers, self.states, self.cfg, self.clock(),
             self.first_sweep or self.clock() - self.started_at < self.cfg.boot_grace, root=self.read_root(),
+            wall=wall,
         )
         self.first_sweep = False
         unhealthy = seen.unhealthy
@@ -445,8 +448,9 @@ class Watchdog:
         """Every sweep: one summary line, and each port that meets the conditions, by name."""
         no_link = sum(1 for s in snapshots if s.delivering and s.link_up is False)
         log.info(
-            "sweep (link): ports=%d delivering=%d no_link=%d dead=%d unknown=%d cycling=%d waiting=%d%s%s",
-            len(snapshots), seen.delivering, no_link, len(seen.dead), len(seen.unknown), len(seen.cycles),
+            "sweep (link): ports=%d delivering=%d no_link=%d dead=%d not_seen_up=%d unknown=%d cycling=%d waiting=%d%s%s",
+            len(snapshots), seen.delivering, no_link, len(seen.dead), len(seen.stale), len(seen.unknown),
+            len(seen.cycles),
             len(seen.waiting), " HOLD" if seen.hold else "", " BREAKER" if seen.breaker_tripped else "",
         )
         for board, sweeps in seen.dead:
@@ -456,6 +460,11 @@ class Watchdog:
             )
         for board, why in seen.unknown:
             log.warning("%s %s", board, why)
+        for board, when in seen.stale:
+            log.info(
+                "%s draws power with no link, but its link was last seen up %s, not within %.0f h: left to a person",
+                board, when, self.cfg.link_seen_window / 3600,
+            )
         if seen.hold:
             log.log(logging.ERROR if seen.hold_alarm else logging.WARNING, "restarting nothing: %s", seen.hold)
         if seen.breaker_tripped:
@@ -685,6 +694,15 @@ class Watchdog:
             self.cfg.poe_off_seconds,
             self.cfg.unhealthy_exit_after,
         )
+        if self.cfg.mode == "link":
+            seen = sum(1 for state in self.states.values() if state.link_up_at is not None)
+            if seen:
+                log.info("the memory holds when %d port(s) last had a link up", seen)
+            else:
+                log.warning(
+                    "the memory holds no port whose link was seen up (first start, or %s/ports.json removed): "
+                    "nothing is cut until a link has been seen up", self.cfg.state_dir,
+                )
         unhealthy_streak = 0
         while not self._shutdown:
             started = self.clock()
