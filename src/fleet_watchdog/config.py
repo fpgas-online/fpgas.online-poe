@@ -26,6 +26,10 @@ class ConfigError(ValueError):
 # table. Keeping the defaults HERE rather than only in the Ansible template
 # means --once against a hand-written file behaves the same as the service.
 _DEFAULTS: dict[str, object] = {
+    # What a port is judged on. "link" (the default): only a port that draws power, has no link and answers no ping
+    # is ever cut (policy.decide_link); nothing logs in, and the camera is not looked at. "ssh": the wider rules,
+    # by login and camera (policy.decide), which can cut a board somebody is using; on only where a site says so.
+    "mode": "link",
     "interval": 300.0,
     "fail_threshold": 2,
     "ssh_timeout": 20.0,
@@ -58,6 +62,8 @@ _DEFAULTS: dict[str, object] = {
     "root_update_hold": 3600.0,
 }
 
+MODES = ("link", "ssh")
+
 _REQUIRED = ("switches_config", "pib_network", "ssh_key", "known_hosts", "state_dir", "nfs_root")
 
 # Settings of the regular restart of boards that work, which this service no
@@ -81,6 +87,7 @@ class WatchdogConfig:
     state_dir: str
     # The directory of the root the boards boot from, as this host sees it.
     nfs_root: str
+    mode: str = "link"
     interval: float = 300.0
     fail_threshold: int = 2
     ssh_timeout: float = 20.0
@@ -140,6 +147,9 @@ def load_config(path: str) -> WatchdogConfig:
             raise ConfigError(
                 f"{path}: {key!r} must be a {type(default).__name__}, got {value!r}"
             ) from exc
+
+    if kwargs["mode"] not in MODES:
+        raise ConfigError(f"{path}: 'mode' must be one of {', '.join(MODES)}, got {kwargs['mode']!r}")
 
     try:
         kwargs["exclude"] = {

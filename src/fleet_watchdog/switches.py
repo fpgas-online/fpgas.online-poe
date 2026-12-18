@@ -44,6 +44,8 @@ class PortSnapshot:
     # The port's link (ifAdminStatus), switched apart from its PoE.
     link_enabled: bool
     power_mw: int | None
+    # Whether the port has a link now (ifOperStatus), as the switch reads it. None: not read.
+    link_up: bool | None = None
 
     @property
     def delivering(self) -> bool:
@@ -136,14 +138,15 @@ def scan_ports(
     ports raises: its link is not known, and the sweep skips that switch.
     """
     skip = excluded | protected_ports(spec)
-    link_enabled = {port.port: port.admin_enabled for port in sw.get_ports()}
+    ports = {port.port: port for port in sw.get_ports()}
     return [
         PortSnapshot(
             board=make_board(spec.index, status.port, pib_network),
             detect=status.detect,
             admin_enabled=status.admin_enabled,
-            link_enabled=link_enabled[status.port],
+            link_enabled=ports[status.port].admin_enabled,
             power_mw=status.power_mw,
+            link_up=ports[status.port].link_up,
         )
         for status in sw.get_poe()
         if 1 <= status.port <= spec.access_ports and status.port not in skip

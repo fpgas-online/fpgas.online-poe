@@ -15,7 +15,7 @@ from tests.watchdog_fakes import FakeSwitch
 
 NOW = 1_000_000.0
 CFG = WatchdogConfig(
-    switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
+    mode="ssh", switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
     camera_fail_threshold=4, max_camera_cycles=2,
 )
 BOARDS = [make_board(2, port, "10.21") for port in range(1, 11)]

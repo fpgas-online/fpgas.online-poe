@@ -17,7 +17,7 @@ from tests.watchdog_fakes import FakeSwitch, FakeSwitchWatchdog
 WALL = 1_800_000_000
 DAY = 24 * 3600
 CFG = WatchdogConfig(
-    switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
+    mode="ssh", switches_config="/s", pib_network="10.21", ssh_key="/k", known_hosts="/kh", state_dir="/sd", nfs_root="/nfs",
 )
 BOARDS = [make_board(2, port, "10.21") for port in range(1, 7)]
 OLD = BOARDS[0]

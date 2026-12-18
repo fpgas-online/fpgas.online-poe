@@ -79,6 +79,8 @@ class BoardState:
 class Reason(str, enum.Enum):
     UNREACHABLE = "unreachable"
     CAMERA = "camera sends no video"
+    # The narrow mode's only reason (decide_link): the port draws power, its link is down and nothing answers a ping.
+    NO_LINK = "draws power, no link, no answer to a ping"
 
 
 @dataclass(frozen=True)
@@ -483,3 +485,113 @@ def _stranger(state: BoardState, obs: Observation) -> str:
         if state.unanswered_cycles else "our login has never worked on this port"
     )
     return f"{what}, so it is not restarted: {obs.error}"
+
+
+# -- the narrow mode ---------------------------------------------------------
+#
+# cfg.mode "link", the default. A port is cut only when, for cfg.fail_threshold sweeps in a row, the switch reads its
+# link DOWN while its PoE is DELIVERING (the Pi draws power and never brought its Ethernet up: the Pi 3B+ that hang in
+# their boot firmware sat at 1.9 W with the link down) and nothing answers a ping at the port's address, and nobody
+# switched the port's power or link off.
+#
+# No visitor can be on such a board: a visitor reaches a board only over its Ethernet, and the link is down. So this
+# mode needs to know nothing of claims or sessions, and it never logs in: a refused or slow login, and the camera, take
+# no part in it. Whatever a visitor does on a board whose link is up, the board is never counted here.
+
+
+@dataclass(frozen=True)
+class LinkDecision:
+    cycles: tuple[tuple[Board, Reason], ...] = ()
+    waiting: tuple[tuple[Board, Reason], ...] = ()
+    # Ports that meet every condition now, and how many sweeps in a row they have.
+    dead: tuple[tuple[Board, int], ...] = ()
+    # Ports this sweep does not judge, and why: a ping that could not be sent, a PoE state the switch gave unreadably.
+    unknown: tuple[tuple[Board, str], ...] = ()
+    attention: tuple[tuple[Board, str], ...] = ()
+    hold: str | None = None
+    hold_alarm: bool = False
+    breaker_tripped: bool = False
+    delivering: int = 0
+    unhealthy: str | None = None
+
+
+def link_dead(snap: PortSnapshot) -> bool:
+    """The switch's half of the rule: powered by its own PoE, switched on by everybody, and no link."""
+    return snap.delivering and not snap.powered_off and snap.link_enabled and snap.link_up is False
+
+
+def decide_link(
+    snapshots: list[PortSnapshot],
+    answers: dict[Board, bool | str],
+    states: MutableMapping[Board, BoardState],
+    cfg: WatchdogConfig,
+    now: float,
+    first_sweep: bool,
+    root: Root,
+    spent: int = 0,
+) -> LinkDecision:
+    """Which ports to cut in the narrow mode. `answers` holds, for each port that link_dead() names, whether something
+    answered a ping at its address (True or False), or why the ping could not be sent (a string)."""
+    if not snapshots:
+        return LinkDecision(unhealthy="no access port found on any switch")
+    dead: list[Board] = []
+    unknown: list[tuple[Board, str]] = []
+    for snap in snapshots:
+        state = states.setdefault(snap.board, BoardState())
+        if snap.unreadable:
+            unknown.append((snap.board, "PoE state unreadable (detect=unknown); not judged"))
+            state.consecutive_failures = 0
+            continue
+        if snap.link_up:
+            # It came up: the next fault has the whole budget again.
+            state.consecutive_failures = 0
+            state.unanswered_cycles = 0
+            continue
+        if not link_dead(snap):
+            state.consecutive_failures = 0
+            continue
+        answer = answers.get(snap.board, "not pinged")
+        if isinstance(answer, str):
+            unknown.append((snap.board, f"the ping could not be sent ({answer}); not judged"))
+            state.consecutive_failures = 0
+        elif answer:
+            # Something answers at its address: not a board that never came up.
+            state.consecutive_failures = 0
+        elif _in_boot_grace(state, cfg, now):
+            # Cut by us a short time ago and still booting: never a second cut inside the grace, nor counting.
+            state.consecutive_failures = 0
+        else:
+            state.consecutive_failures += 1
+            dead.append(snap.board)
+    seen = LinkDecision(
+        dead=tuple((b, states[b].consecutive_failures) for b in dead),
+        unknown=tuple(unknown),
+        delivering=sum(1 for s in snapshots if s.delivering),
+    )
+    if root.hold:
+        for board in dead:
+            states[board].consecutive_failures = 0
+        return replace(seen, hold=root.hold, hold_alarm=root.alarm)
+    if _mostly_failing(len(dead), seen.delivering, cfg):
+        # Most powered ports without a link at once is a switch, its firmware or the power, not the boards.
+        for board in dead:
+            states[board].consecutive_failures = 0
+        return replace(seen, breaker_tripped=True)
+    if first_sweep:
+        return seen
+    wanted: list[tuple[Board, Reason]] = []
+    attention: list[tuple[Board, str]] = []
+    for board in sorted(dead, key=lambda b: -states[b].consecutive_failures):
+        state = states[board]
+        if state.consecutive_failures < cfg.fail_threshold:
+            continue
+        if state.unanswered_cycles >= cfg.max_recovery_attempts:
+            attention.append((
+                board,
+                f"draws power with no link after {state.unanswered_cycles} power cycles for it; given up until its "
+                f"link comes up. Needs on-site attention",
+            ))
+            continue
+        wanted.append((board, Reason.NO_LINK))
+    room = max(0, cfg.max_cycles_per_sweep - spent)
+    return replace(seen, cycles=tuple(wanted[:room]), waiting=tuple(wanted[room:]), attention=tuple(attention))

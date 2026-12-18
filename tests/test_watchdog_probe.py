@@ -17,7 +17,7 @@ BOARD = make_board(2, 42, "10.21")
 
 def cfg(**overrides):
     base = WatchdogConfig(
-        switches_config="/s",
+        mode="ssh", switches_config="/s",
         pib_network="10.21",
         ssh_key="/var/lib/fleet-watchdog/id_ed25519",
         known_hosts="/var/lib/fleet-watchdog/known_hosts", state_dir="/sd", nfs_root="/nfs",
