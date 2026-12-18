@@ -245,8 +245,8 @@ It power-cycles a port only when all of these hold for `fail_threshold` sweeps i
 - nobody switched the port's power or its link off;
 - this service **saw the port's link up** within `link_seen_window` (24 hours). It is for a board that was up and did
   not come back, such as a Pi that hangs in its boot firmware at a restart. A port that has drawn power with no link
-  for longer, or whose link it never saw up, is left to a person; it is named every sweep (at `--verbose`) and never
-  pinged. A device that never makes a link, such as an Orange Pi waiting in USB FEL mode, is therefore never cut.
+  for longer, or whose link it never saw up, is left to a person; it is named every sweep and never pinged.
+  A time ahead of the clock does not count as seen up. A device that never makes a link, such as an Orange Pi waiting in USB FEL mode, is therefore never cut.
   When the link was last seen up is kept in `ports.json`, so it outlives a restart. With no `ports.json` (the first
   start, or the file removed) nothing has been seen up, so nothing is cut until a link has been, and the service
   says so at its start. A `ports.json` it cannot read stops the service, as before.
@@ -257,7 +257,8 @@ is up is never cut, whatever runs on it. A port whose link is down and draws no 
 off) is never cut either.
 
 The limits below apply to it as well: at most `max_recovery_attempts` cycles for each port, given back when its link
-is seen up at two sweeps in a row after `boot_grace` (a link that flaps, up at single sweeps, does not give it back); never a second cycle within `boot_grace`, and no cycle in the first `boot_grace` after a
+is seen up at two sweeps in a row after `boot_grace` (a link that flaps, up at single sweeps, does not give it
+back); never a second cycle within `boot_grace`, and no cycle in the first `boot_grace` after a
 start (the time of a cycle is not kept across a restart); at most `max_cycles_per_sweep` cycles in one sweep; nothing while
 the boards' root is updated, nor for `root_update_hold` after; no cycle in the first sweep after a start. Its own
 breaker counts more than `breaker_fraction` of the powered ports without a link at once, on all switches or on any

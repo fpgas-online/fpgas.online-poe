@@ -523,8 +523,9 @@ class LinkDecision:
 
 
 def seen_up_lately(state: BoardState, cfg: WatchdogConfig, wall: float) -> bool:
-    """This service saw the port's link up within cfg.link_seen_window."""
-    return state.link_up_at is not None and wall - state.link_up_at <= cfg.link_seen_window
+    """This service saw the port's link up within cfg.link_seen_window. A time ahead of the clock (a clock set back,
+    a file written by hand) is not "lately": it would keep a long-dead port a candidate until the clock caught up."""
+    return state.link_up_at is not None and 0 <= wall - state.link_up_at <= cfg.link_seen_window
 
 
 def link_dead(snap: PortSnapshot) -> bool:
@@ -561,6 +562,7 @@ def decide_link(
         if snap.unreadable:
             unknown.append((snap.board, "PoE state unreadable (detect=unknown); not judged"))
             state.consecutive_failures = 0
+            state.link_up_sweeps = 0
             continue
         if snap.link_up:
             state.link_up_at = int(wall)

@@ -521,3 +521,20 @@ def test_a_link_up_at_one_sweep_only_does_not_give_the_cap_back(make):
         sweeps(wd)
         sw.link_up.discard(HUNG.port)
     assert sw.writes(HUNG) == [False, True] * 2
+
+
+def test_a_link_time_ahead_of_the_clock_is_not_seen_up_lately(make):
+    """A clock set back after the time was written: the port would stay a candidate until the clock caught up."""
+    sw = Switch()
+    wd = make(sw)
+    wd.states[HUNG].link_up_at = int(wd.now[0] + 5 * 86400)
+    sweeps(wd, 5)
+    assert sw.writes(HUNG) == [] and sw.writes(HUNG2)[:2] == [False, True]
+
+
+def test_an_unreadable_sweep_between_two_sweeps_up_does_not_give_the_cap_back():
+    board = make_board(2, 11, "10.21")
+    states = {board: BoardState(unanswered_cycles=2, link_up_at=0)}
+    for port in (snap(board, link_up=True), snap(board, detect=PoEDetect.UNKNOWN), snap(board, link_up=True)):
+        decide_link([port, *ALIVE], {}, states, CFG, 10000.0, False, Root(), wall=0.0)
+    assert states[board].unanswered_cycles == 2
