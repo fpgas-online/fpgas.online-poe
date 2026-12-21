@@ -33,6 +33,13 @@ class Root:
     alarm: bool = False
     # Somebody holds the reboots of the whole fleet.
     inhibited: bool = False
+    # Whether the root is being updated, or was just now, cannot be told: the
+    # lock, the marker or the inhibit file cannot be read, or the marker holds
+    # no time. hold and alarm are then set as for any hold, and generation is
+    # None. For a reader that must not call this "held" (the site's deploy-hold
+    # page says "unknown"); the watchdog does not look at it. A lock that says
+    # no time, a stuck lock and a marker from the future are known, so False.
+    unreadable: bool = False
 
 
 def read_root(path: str, now: float, update_hold: float) -> Root:
@@ -46,7 +53,7 @@ def read_root(path: str, now: float, update_hold: float) -> Root:
     try:
         lock = _first_line(path, "update.lock")
     except OSError as exc:
-        return Root(hold=f"cannot tell whether the boards' root is being updated: {exc}", alarm=True)
+        return Root(hold=f"cannot tell whether the boards' root is being updated: {exc}", alarm=True, unreadable=True)
     if lock is not None:
         since = _epoch(lock)
         stuck = since is None or now - since > LOCK_MAX_AGE
@@ -61,12 +68,14 @@ def read_root(path: str, now: float, update_hold: float) -> Root:
         marker = _first_line(path, "generation")
         inhibited = os.path.lexists(os.path.join(path, DIRECTORY, "inhibit"))
     except OSError as exc:
-        return Root(hold=f"cannot tell when the boards' root was updated: {exc}", alarm=True)
+        return Root(hold=f"cannot tell when the boards' root was updated: {exc}", alarm=True, unreadable=True)
     if marker is None:
         return Root(inhibited=inhibited)
     generation = _epoch(marker)
     if generation is None:
-        return Root(hold=f"cannot tell when the boards' root was updated: its marker says {marker!r}", alarm=True)
+        return Root(
+            hold=f"cannot tell when the boards' root was updated: its marker says {marker!r}", alarm=True, unreadable=True
+        )
     until = generation + update_hold
     hold = None
     # By the server's own clock, so a marker from the future is a wrong one.
