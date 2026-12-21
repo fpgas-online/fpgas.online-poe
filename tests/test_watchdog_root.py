@@ -3,6 +3,7 @@ is said. No switch, no board, no network."""
 
 import dataclasses
 import logging
+import os
 
 import pytest
 from netgear_switch import PoEDetect
@@ -362,3 +363,63 @@ def test_the_service_stops_without_the_boards_root(service, tmp_path, caplog):
         assert service.run() == 1
     assert any("nfs_root" in r.message and "Stopping" in r.message for r in caplog.records)
     assert service.fake[2].log == []
+
+
+# -- whether a caller can tell an unknown state from a hold ------------------
+# For a reader other than the watchdog (the site's deploy-hold page): unreadable
+# marks only the reads that leave "is the root being updated?" unanswered. The
+# watchdog itself does not look at it: its holds and alarms are those above.
+
+
+@pytest.mark.parametrize("name", ["update.lock", "generation"])
+def test_a_file_that_cannot_be_read_leaves_the_state_unknown(root, tmp_path, name):
+    (tmp_path / "root/etc/nfsroot-watchdog" / name).mkdir(parents=True)
+    got = read_root(root(), WALL, 3600)
+    assert got.unreadable is True
+    assert got.hold.startswith("cannot tell ") and got.alarm is True and got.generation is None
+
+
+def test_an_inhibit_that_cannot_be_checked_leaves_the_state_unknown(root, monkeypatch):
+    path = root(generation=line(DAY))
+    real = os.path.lexists
+
+    def lexists(p):
+        if p.endswith("inhibit"):
+            raise PermissionError(13, "Permission denied", p)
+        return real(p)
+
+    monkeypatch.setattr("fleet_watchdog.root.os.path.lexists", lexists)
+    got = read_root(path, WALL, 3600)
+    assert got.unreadable is True
+    assert got.hold.startswith("cannot tell when") and got.alarm is True and got.generation is None
+
+
+@pytest.mark.parametrize("text", ["", "soon\n", "-5 x\n"])
+def test_a_marker_that_says_no_time_leaves_the_state_unknown(root, text):
+    got = read_root(root(generation=text), WALL, 3600)
+    assert got.unreadable is True
+    assert got.hold and got.alarm is True and got.generation is None
+
+
+@pytest.mark.parametrize("text", ["", "soon\n", "-5 x\n"])
+def test_a_lock_that_says_no_time_is_known_to_hold(root, text):
+    got = read_root(root(update_lock=text), WALL, 3600)
+    assert got.unreadable is False
+    assert got.hold and got.alarm is True
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {},
+        {"inhibit": ""},
+        {"update_lock": line(60)},
+        {"update_lock": line(DAY + 60)},
+        {"generation": line(60)},
+        {"generation": line(3600)},
+        {"generation": line(-DAY)},
+    ],
+    ids=["never updated", "inhibited", "lock", "stuck lock", "in the window", "after the window", "from the future"],
+)
+def test_every_state_that_can_be_told_is_not_unreadable(root, files):
+    assert read_root(root(**files), WALL, 3600).unreadable is False
