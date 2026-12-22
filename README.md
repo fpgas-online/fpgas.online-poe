@@ -119,6 +119,27 @@ confirmed) and after a `power` to off, the view starts the gateway's `fpgas-rele
 fpgas.online-infra's `pxe` role) for the port, through sudo, in the background. Off unless the site sets
 `SNMP_SWITCH_LEASE_RELEASE = True` (`snmp_switch/release.py`).
 
+### The on a power cycle owes its port
+
+A `toggle` or `cycle_port` switches the port off and then on. Before the off it writes, in the store of the ports'
+holds (`SNMP_SWITCH_RATE_LIMIT_CACHE`), a record of the on it owes the port, and it holds a per-port lock (30
+seconds at most) until its on is done. Once the switch confirms the on, the record is removed; if the on is not
+confirmed the record stays. A store that cannot take the record refuses the cycle (503) before anything is sent. A
+`power` request takes the same lock and removes the port's record before it acts: a person's choice is never undone.
+When the lock is held, `toggle` and `power` answer 429 with `Retry-After` and send nothing.
+
+If the process running the cycle dies between the off and the on, the switch poller (below) switches the port on
+(`snmp_switch/owed.py`). It acts on a record 15 seconds after the record's time; reads the port first, and only
+removes the record if the port is already on; and gives up 15 minutes after the record's time (the site's own bound
+for a board to come back after a restart), with an error in the journal and the board page line `snmp: the port may
+still be off: a power cycle's own on never came; press Reset`. A port switched on by the poller gets the line
+`snmp: set power on at <time>, by the switch poller: the power cycle's own on did not come`.
+
+The finisher can't tell one case apart: a person who switches a port off outside poe (the switch's own pages, an
+SNMP tool) less than 15 minutes after a cycle that died. That port is switched on again. This is an accepted limit.
+The fleet watchdog's own power cycle writes no record. If it cuts a port that still holds a dead cycle's record, the
+poller may switch that port on before the watchdog does, which only makes the watchdog's off shorter.
+
 ## The switch poller
 
 `manage.py switch_poller` (the site's Django project; a systemd service on the gateway) watches every board port
@@ -138,6 +159,8 @@ of the per-port-VLAN switches (`snmp_switch/poller.py`):
   and dnsmasq's lease file (only each lease's address and expiry) (`snmp_switch/gateway.py`). A lease that runs
   longer than the current lease time was granted under an earlier one, so it counts as granted before the port
   went down.
+- After each poll it switches on the ports that power cycles left off (see "The on a power cycle owes its port"
+  above); a failure there is logged and the polling goes on. Nothing else is written to a switch.
 - It runs `Type=notify` with a watchdog: one `WATCHDOG=1` per finished poll and before each release, and a
   summary line in the journal every 300 polls. A poll that read no switch at all still counts as finished, so the
   watchdog does not show a switch outage or a broker outage; the journal does (next two points). It connects to the
