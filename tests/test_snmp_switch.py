@@ -24,7 +24,7 @@ from netgear_switch.errors import NetgearSwitchError
 from netgear_switch.virtual.server import VirtualSwitch
 from pysnmp.hlapi import v3arch
 
-from snmp_switch import switches, utils, views
+from snmp_switch import owed, switches, utils, views
 from snmp_switch.switches import PortRef
 from switch_setup.plan import SwitchSpec
 from tests import policy
@@ -43,6 +43,11 @@ def confirmed(response):
     at = datetime.fromisoformat(body.pop("at"))
     assert at.tzinfo is not None and abs((datetime.now().astimezone() - at).total_seconds()) < 60, at
     return body
+
+
+def claims():
+    """The ports' holds in the store (claims), leaving out the records of owed ons (snmp_switch.owed)."""
+    return [k for k in caches["poe-rate-limit"]._cache if ":owed-on" not in k]
 
 
 def post(path, body):
@@ -397,7 +402,7 @@ def test_a_port_the_switch_still_reports_off_counts_as_left_off(legacy_switch, m
     r = post("/toggle", {"port": "9"})
     assert r.status_code == 502
     assert "The port may be off" in r.json()["error"]
-    assert caches["poe-rate-limit"]._cache == {}
+    assert claims() == [] and owed.owed(PortRef(None, 9)) is not None  # the port may be off: its on stays owed
 
 
 def test_when_off_fails_on_is_still_sent_and_reset_can_be_pressed_again(flaky_on, legacy_switch):
@@ -963,7 +968,7 @@ def test_a_reset_whose_on_reads_back_as_nothing_is_not_a_success(scripted, no_re
     scripted("off", *[None] * views.ON_ATTEMPTS)
     r = post("/toggle", {"switch": 2, "port": PORT})
     assert r.status_code == 502 and "The port may be off" in r.json()["error"]
-    assert caches["poe-rate-limit"]._cache == {}
+    assert claims() == [] and owed.owed(PortRef(2, PORT)) is not None  # the port may be off: its on stays owed
 
 
 @pytest.mark.parametrize("off, on, says", [
@@ -1232,7 +1237,7 @@ def test_a_legacy_status_the_switch_answered_with_an_error_is_a_502_with_the_rea
 def test_a_legacy_toggle_the_switch_answered_with_an_error_is_a_502_and_holds_nothing(snmp_v3, answer):
     snmp_v3["value"] = answer()
     assert_visitor_told_nothing_of_the_switch(post("/toggle", {"port": "9"}))
-    assert caches["poe-rate-limit"]._cache == {}
+    assert claims() == [] and owed.owed(PortRef(None, 9)) is not None  # the port may be off: its on stays owed
 
 
 @pytest.mark.parametrize("answer", BROKEN_ANSWERS.values(), ids=BROKEN_ANSWERS.keys())
@@ -1309,7 +1314,7 @@ def test_a_board_page_that_cannot_be_told_does_not_stop_the_sites_own_cycle(scri
 def test_a_board_page_that_cannot_be_told_still_leaves_a_failed_cycle_released(scripted, board_page_down):
     scripted("off", *[TimeoutError("no answer")] * views.ON_ATTEMPTS)
     assert post("/toggle", {"switch": 2, "port": PORT}).status_code == 502
-    assert caches["poe-rate-limit"]._cache == {}
+    assert claims() == [] and owed.owed(PortRef(2, PORT)) is not None  # the port may be off: its on stays owed
 
 
 def test_a_board_page_that_cannot_be_told_does_not_stop_a_power_answer(scripted, no_release, board_page_down):

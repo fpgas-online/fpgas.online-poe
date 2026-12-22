@@ -16,6 +16,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from netgear_switch.errors import NetgearSwitchError
 
+from snmp_switch import owed
 from snmp_switch.policy import hold_after, port_policy, release_toggle_claim, seconds_until_toggle_allowed
 from snmp_switch.release import start_release
 from snmp_switch.switches import (
@@ -34,6 +35,8 @@ log = logging.getLogger(__name__)
 # the view gives up and says the port may be off.
 ON_ATTEMPTS = 3
 ON_RETRY_SECONDS = 1
+# How long a Reset holds the port's power off.
+OFF_SECONDS = .5
 
 # The longest a line for a board page may take. Telling the page is not part of the switch's work: it is bounded so
 # that a channel layer that does not answer cannot hold up an answer, a claim or a lease.
@@ -215,37 +218,24 @@ def _cycle(ref, why=""):
     # Nothing but the switch may come between the off and the on tries: the board page is told at the end.
     lines = [f"snmp: power cycle: {why}"] if why else []
 
-    # Off. If the switch did not take it, the port is most likely still on,
-    # but that is not known: either way the "on" below is still sent.
+    # The on this cycle owes is recorded before the off, under the port's lock, so that if this process dies in
+    # between, the switch poller switches the port on (snmp_switch.owed). The lock keeps the poller out while this
+    # cycle runs.
+    sent = False
     try:
-        off = poe.set(False)
+        with owed.lock(ref) as taken:
+            if not taken:
+                # the switch poller is switching this port on after an earlier cycle that did not finish
+                raise CycleHeld(ref, owed.LOCK_SECONDS)
+            owed.record(ref, OFF_SECONDS, why or "reset")
+            sent = True
+            off, off_failed, off_taken, on, on_failed = _off_and_on(ref, poe, lines)
+            if not on_failed:
+                owed.clear(ref)  # a port the switch confirmed on owes nothing; one that may be off keeps its record
     except Exception:
-        log.exception("%s: switching off failed", ref)
-        off, off_failed = None, True
-    else:
-        off_failed = False
-        lines.append(f"snmp: set power {off}")
-        time.sleep(.5)
-    off_taken = not off_failed and off == "off"
-
-    # On, and not left at one try: a port this view switched off must not
-    # stay off because one answer from the switch went missing.
-    on, on_failed = None, True
-    for attempt in range(ON_ATTEMPTS):
-        if attempt:
-            time.sleep(ON_RETRY_SECONDS)
-        try:
-            on = poe.set(True)
-        except Exception:
-            log.exception("%s: switching on failed (try %d of %d)", ref, attempt + 1, ON_ATTEMPTS)
-            on = None
-        else:
-            on_failed = on != "on"  # None (a port the switch does not list) is not on
-            if on_failed:
-                log.error("%s: the switch answered %r to switching on (try %d of %d)", ref, on, attempt + 1,
-                          ON_ATTEMPTS)
-        if not on_failed:
-            break
+        if not sent:
+            release_toggle_claim(ref)  # nothing was sent to the switch: the claim goes back
+        raise
 
     try:
         if off_taken:
@@ -276,6 +266,43 @@ def _cycle(ref, why=""):
             tell_board_page(ref, line)
 
     return [off, on]
+
+
+def _off_and_on(ref, poe, lines):
+    """Switch `ref` off, wait OFF_SECONDS when the switch answered, and switch it on (ON_ATTEMPTS tries). Returns
+    (off, off_failed, off_taken, on, on_failed); appends the board page's lines to `lines`."""
+    # Off. If the switch did not take it, the port is most likely still on,
+    # but that is not known: either way the "on" below is still sent.
+    try:
+        off = poe.set(False)
+    except Exception:
+        log.exception("%s: switching off failed", ref)
+        off, off_failed = None, True
+    else:
+        off_failed = False
+        lines.append(f"snmp: set power {off}")
+        time.sleep(OFF_SECONDS)
+    off_taken = not off_failed and off == "off"
+
+    # On, and not left at one try: a port this view switched off must not
+    # stay off because one answer from the switch went missing.
+    on, on_failed = None, True
+    for attempt in range(ON_ATTEMPTS):
+        if attempt:
+            time.sleep(ON_RETRY_SECONDS)
+        try:
+            on = poe.set(True)
+        except Exception:
+            log.exception("%s: switching on failed (try %d of %d)", ref, attempt + 1, ON_ATTEMPTS)
+            on = None
+        else:
+            on_failed = on != "on"  # None (a port the switch does not list) is not on
+            if on_failed:
+                log.error("%s: the switch answered %r to switching on (try %d of %d)", ref, on, attempt + 1,
+                          ON_ATTEMPTS)
+        if not on_failed:
+            break
+    return off, off_failed, off_taken, on, on_failed
 
 
 # The most characters of a client's user agent or address that are logged.
@@ -349,7 +376,20 @@ def power(ref, request, body):
         return response
 
     try:
-        state = poe.set(on)
+        with owed.lock(ref) as taken:
+            if not taken:
+                # the switch poller is switching this port on after a power cycle that did not finish
+                release_toggle_claim(ref)
+                log_power(ref, on, request, f'rate-limited {owed.LOCK_SECONDS}s (owed on)')
+                response = JsonResponse(
+                    {'error': f'{ref} is being switched back on after a power cycle that did not finish; try again '
+                              f'in {owed.LOCK_SECONDS} seconds. Nothing was sent to the switch'},
+                    status=429)
+                response['Retry-After'] = str(owed.LOCK_SECONDS)
+                return response
+            # a person decides the port's power: an on that a cycle still owes it is not to be done any more
+            owed.clear(ref)
+            state = poe.set(on)
     except Exception as e:
         # nothing is known to have happened: someone may try again at once
         release_toggle_claim(ref)
