@@ -81,17 +81,18 @@ def lock_key(ref):
 
 
 def record(ref, off_seconds, by):
-    """Record that a cycle owes `ref` an on `off_seconds` from now. `by` says which cycle, for the log. Raises when the
-    store cannot take it: a cycle must not switch a port off with nothing to switch it back on."""
-    due = time.time() + off_seconds
+    """Record that a cycle owes `ref` an on `off_seconds` from now, and return the record ({"due", "by", "id"}). `by`
+    says which cycle, for the log; `id` tells this cycle's record from a later one. Raises when the store cannot take
+    it: a cycle must not switch a port off with nothing to switch it back on."""
+    rec = {"due": time.time() + off_seconds, "by": by, "id": uuid.uuid4().hex}
     try:
-        _store().set(record_key(ref), {"due": due, "by": by},
-                     timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
+        _store().set(record_key(ref), rec, timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
     except PoeConfigError:
         raise
     except Exception as e:
         log.exception("%s: the on that a power cycle owes could not be recorded", ref)
         raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
+    return rec
 
 
 def clear(ref):
@@ -144,9 +145,9 @@ class Lock:
             log.exception("%s: the owed-on lock could not be given back; it runs out in %d s", self.ref, LOCK_SECONDS)
 
 
-@contextmanager
-def lock(ref):
-    """Hold `ref`'s lock while the block runs; yields a Lock, false when not taken: someone else is switching."""
+def take(ref):
+    """Try to take `ref`'s lock: a Lock, false when not taken (someone else is switching). The caller gives it back
+    (Lock.give_back); lock() does that for a block."""
     store = _store()
     token = uuid.uuid4().hex
     try:
@@ -154,7 +155,13 @@ def lock(ref):
     except Exception as e:
         log.exception("%s: the owed-on lock could not be taken", ref)
         raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
-    held = Lock(store, ref, token if taken else None)
+    return Lock(store, ref, token if taken else None)
+
+
+@contextmanager
+def lock(ref):
+    """Hold `ref`'s lock while the block runs; yields a Lock, false when not taken: someone else is switching."""
+    held = take(ref)
     try:
         yield held
     finally:
