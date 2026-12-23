@@ -98,17 +98,19 @@ def _refused(e):
 def record(ref, off_seconds, by):
     """Record that a cycle owes `ref` an on `off_seconds` from now, and return the record ({"due", "by", "id",
     "off_at"}). `by` says which cycle, for the log; `id` tells this cycle's record from a later one; `off_at` is None
-    until the switch confirms the off (reschedule). Removes the port's finished cycle (finished()). Raises when the
-    store cannot take it: a cycle must not switch a port off with nothing to switch it back on."""
+    until the switch confirms the off (reschedule). Removes the port's finished cycle (finished()) first: a page must
+    not say "switched on again" beside an on that is owed. Raises when the store cannot do either: a cycle must not
+    switch a port off with nothing to switch it back on, nor beside an earlier cycle's end."""
     rec = {"due": time.time() + off_seconds, "by": by, "id": uuid.uuid4().hex, "off_at": None}
     try:
-        _store().set(record_key(ref), rec, timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
+        store = _store()
+        store.delete(finished_key(ref))
+        store.set(record_key(ref), rec, timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
     except PoeConfigError:
         raise
     except Exception as e:
         log.exception("%s: the on that a power cycle owes could not be recorded", ref)
         raise _refused(e) from e
-    forget_finished(ref)  # a page must not say "switched on again" beside an on that is owed
     return rec
 
 
@@ -136,9 +138,10 @@ def clear(ref):
 def owed(ref):
     """The record for `ref` ({"due", "by", "id", "off_at"}), or None. PoeConfigError when the store does not
     answer."""
-    store = _store()
     try:
-        return store.get(record_key(ref))
+        return _store().get(record_key(ref))
+    except PoeConfigError:
+        raise  # no store configured: its own words
     except Exception as e:
         log.exception("%s: the record of an owed on could not be read", ref)
         raise _refused(e) from e
@@ -157,8 +160,8 @@ def finished(ref, rec, on_at, by):
 
 
 def forget_finished(ref):
-    """Remove `ref`'s finished cycle: a new cycle owes an on, or a person decided the port's power through /power. A
-    store that does not answer is logged."""
+    """Remove `ref`'s finished cycle: a person decided the port's power (a /power request past its hold and lock, or
+    switch_on with no owed on). A store that does not answer is logged."""
     try:
         _store().delete(finished_key(ref))
     except Exception:
@@ -169,9 +172,10 @@ def last_cycle(ref):
     """The cycle of `ref` that ended within KEEP_FINISHED with the switch confirming its on: {"off_at" (None when the
     switch never confirmed its off), "on_at", "by" (BY_RESET, BY_CYCLE, BY_POLLER or BY_HAND), "why", "id"}, times in
     seconds since the epoch; None when there is none. PoeConfigError when the store does not answer."""
-    store = _store()
     try:
-        return store.get(finished_key(ref))
+        return _store().get(finished_key(ref))
+    except PoeConfigError:
+        raise  # no store configured: its own words
     except Exception as e:
         log.exception("%s: the end of a power cycle could not be read", ref)
         raise _refused(e) from e
