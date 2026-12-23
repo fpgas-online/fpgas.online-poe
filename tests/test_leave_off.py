@@ -280,3 +280,29 @@ def test_a_store_that_does_not_answer_refuses_rather_than_says_dead_or_alive(sit
     monkeypatch.setattr(owed, "_store", lambda: Broken())
     with pytest.raises(switches.PoeConfigError, match="not answering"):
         owed.poller_alive(10)
+
+
+# --- owed_on --------------------------------------------------------------------------------------------------------
+
+def test_owed_on_reads_the_record_and_sends_nothing(site):
+    assert leave_off.owed_on(2, 5) is None
+    done = leave_off.leave_off(2, 5, "finisher test")
+    site.sent.clear()
+    assert leave_off.owed_on(2, 5) == {"due": done["due"], "by": "finisher test", "id": done["id"]}
+    assert site.sent == []
+
+
+def test_owed_on_keeps_the_same_bounds(site):
+    with pytest.raises(Refused, match="no switch named"):
+        leave_off.owed_on(None, 5)
+    with pytest.raises(PoeNotABoardPort):
+        leave_off.owed_on(2, 51)
+
+
+def test_owed_on_refuses_when_the_store_does_not_answer(site, monkeypatch):
+    class Broken:
+        def get(self, key):
+            raise ConnectionError("redis gone")
+    monkeypatch.setattr(owed, "_store", lambda: Broken())
+    with pytest.raises(switches.PoeConfigError, match="not answering"):
+        leave_off.owed_on(2, 5)
