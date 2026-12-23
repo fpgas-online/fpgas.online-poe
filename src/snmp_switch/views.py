@@ -351,9 +351,7 @@ def _on_later(ref, poe, rec, why):
                       rec["by"])
 
 
-def clock(epoch=None):
-    """A time for the board page's status log: the site's local time, to the second."""
-    return datetime.fromtimestamp(time.time() if epoch is None else epoch).astimezone().strftime("%H:%M:%S")
+clock = owed.clock  # "HH:MM:SS UTC", as the board page gives every clock
 
 
 def _off_and_on(ref, poe, lines, keep, off_seconds=OFF_SECONDS, timed=False):

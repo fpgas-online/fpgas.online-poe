@@ -31,7 +31,7 @@ import logging
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 
 from django.conf import settings
 from django.core.cache import caches
@@ -244,10 +244,16 @@ def _finish_one(ref, rec, open_port, tell, t):
         clear(ref)
         log.warning("%s: switched on by the switch poller: the power cycle (%s) owed it an on since %s and did "
                     "not finish", ref, rec["by"], _at(rec["due"]))
-        tell(ref, f"snmp: set power on at {_at(time.time())}, by the switch poller: the power cycle's own on "
+        tell(ref, f"snmp: set power on at {clock()}, by the switch poller: the power cycle's own on "
                   f"did not come")
         return "on"
 
 
 def _at(epoch):
     return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def clock(epoch=None):
+    """A time for a board page's status log, "HH:MM:SS UTC": the page gives every clock in UTC, whatever the gateway's
+    own zone."""
+    return datetime.fromtimestamp(time.time() if epoch is None else epoch, timezone.utc).strftime("%H:%M:%S UTC")

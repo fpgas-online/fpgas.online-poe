@@ -13,7 +13,7 @@ from django.test import override_settings
 from snmp_switch import owed, switches, views
 from tests.test_owed_on import REF, finish, post, site  # noqa: F401  (site: the fixture)
 
-TIME = r"\d\d:\d\d:\d\d"
+TIME = r"\d\d:\d\d:\d\d UTC"
 REAL_LATER, REAL_SLEEP = views._later, time.sleep  # before any fixture replaces them
 
 
@@ -191,3 +191,16 @@ def test_power_says_held_or_locked(site):  # noqa: F811
     assert post("/power", {"port": 9, "on": False}).status_code == 200
     r = post("/power", {"port": 9, "on": True})
     assert r.status_code == 429 and r.json()["reason"] == "held"
+
+
+def test_the_page_lines_give_utc_whatever_the_gateways_zone(later, monkeypatch):
+    monkeypatch.setenv("TZ", "Australia/Adelaide")
+    time.tzset()
+    try:
+        post("/toggle", {"port": "9"})
+        stamp = time.time()
+        off_at = re.search(r"off at (\d\d:\d\d:\d\d) UTC", later.told[0][1]).group(1)
+        assert off_at in {time.strftime("%H:%M:%S", time.gmtime(stamp - d)) for d in (0, 1)}
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()

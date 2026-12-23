@@ -138,8 +138,8 @@ Where `SNMP_SWITCH_OWED_ON_FINISHER` is `True`, a `toggle` sends the off, and on
 interpreter waits for, so a gentle restart still switches the port on. At the record's time the thread takes the lock
 again and switches the port on, but only if the record is still this cycle's own: a `power` since (which needs the
 port's hold cleared first) or the switch poller has decided otherwise. The board page gets
-`snmp: set power off at HH:MM:SS; on due at HH:MM:SS` after the off, then `snmp: set power on at HH:MM:SS`, or, if
-the switch does not confirm the on, `snmp: the switch did not confirm switching the power back on at HH:MM:SS; the
+`snmp: set power off at HH:MM:SS UTC; on due at HH:MM:SS UTC` after the off, then `snmp: set power on at HH:MM:SS UTC`, or, if
+the switch does not confirm the on, `snmp: the switch did not confirm switching the power back on at HH:MM:SS UTC; the
 switch poller tries again`. The hold is then given back and the record stays for the poller. An off the switch did
 not take is answered at once, as before (the on is sent in the request, and a 502 says what is known).
 `cycle_port` stays in its call: the same longer off and timed lines, with `["off", "on"]` once it is done.
@@ -154,7 +154,7 @@ If the process running the cycle dies between the off and the on, the switch pol
 - 15 minutes after the record's time (the site's own bound for a board to come back after a restart), a port that is
   not on is left as it is, with an error in the journal and the board page line `snmp: the port may still be off: a
   power cycle's own on never came; press Reset`.
-- A port it switches on gets the line `snmp: set power on at <time>, by the switch poller: the power cycle's own on
+- A port it switches on gets the line `snmp: set power on at HH:MM:SS UTC, by the switch poller: the power cycle's own on
   did not come`.
 
 The poller can't tell one case apart: a person who switches a port off outside poe (the switch's own pages, an SNMP
