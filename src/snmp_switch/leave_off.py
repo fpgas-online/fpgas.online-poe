@@ -4,10 +4,14 @@ tool, for a port that no visitor can be using. The site's own command decides th
 the port carries the label it was given, is not offered, has no boards and is not held) and then calls leave_off().
 switch_on() is the way back by hand, should the finisher not come.
 
-Both refuse (Refused, with the reason) rather than guess:
+Both refuse rather than guess, and send nothing to the switch:
 
-- a port that is not an access port of a per-port-VLAN switch: only those have a finisher (the legacy single switch
-  has no poller);
+- a port that is not an access port of a per-port-VLAN switch, as the views bound it (PoeNotABoardPort,
+  PoeRequestError), or no switch named (Refused): only those switches have a finisher, the legacy single switch has
+  no poller;
+
+and, with Refused and the reason:
+
 - a port claimed by a Reset, a /power or another call here (the claim's hold has not run out);
 - a port whose lock is taken: a cycle, a /power or the switch poller is switching it;
 
@@ -60,8 +64,8 @@ def _claim(ref):
 
 def owed_on(switch, port):
     """The on that access port `port` of switch `switch` is owed ({"due", "by", "id"}: the record leave_off() returns
-    the id of), or None. Sends nothing to the switch. Refused and PoeNotABoardPort as for leave_off(); PoeConfigError
-    when the store does not answer."""
+    the id of), or None. Sends nothing to the switch. Refused, PoeRequestError and PoeNotABoardPort as for
+    leave_off(); PoeConfigError when the store does not answer."""
     ref = _ref(switch, port)
     try:
         return owed.owed(ref)
@@ -78,16 +82,16 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
 
     The port's claim is taken (refused when one is held) and given back once the off is done, on purpose: the abort,
     switch_on(), must not be held up by the hold after an on. So while the port is left off nothing holds off another
-    Reset or /power on it; on a port no visitor can be using, only the management page's operator could send one. Its
-    lock is held from before the record until the off is answered. The switch's answer starts the
-    off, as a Reset's does: the on is due that answer's time plus what a Reset's off lasts on this host
-    (SNMP_SWITCH_ON_AFTER_OFF where policy.finisher_runs(), otherwise views.OFF_SECONDS), and the poller switches the
-    port on owed.FINISH_AFTER seconds after that.
+    Reset or /power on it; on a port no visitor can be using, only the management page's operator could send one.
+    Its lock is held from before the record until the off is answered. The switch's answer starts the off, as a
+    Reset's does: the on is due that answer's time plus what a Reset's off lasts on this host (SNMP_SWITCH_ON_AFTER_OFF
+    where policy.finisher_runs(), otherwise views.OFF_SECONDS), and the poller switches the port on
+    owed.FINISH_AFTER seconds after that.
 
     Returns {"ref", "off_at", "due", "id", "by"}: the times in seconds since the epoch, and the record's id. Raises
     Refused when nothing was sent, SwitchFailed when the switch did not confirm the off (the record then stays: the
-    poller reads the port, and switches it on or removes the record), PoeConfigError and PoeNotABoardPort as the
-    views do."""
+    poller reads the port, and switches it on or removes the record), PoeConfigError, PoeRequestError and
+    PoeNotABoardPort as the views do."""
     from snmp_switch.views import OFF_SECONDS, release_lease, tell_board_page
 
     ref = _ref(switch, port)
@@ -129,11 +133,11 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
 def switch_on(switch, port, why):
     """The way back by hand, for when the finisher did not come. It does not refuse a port that owes an on, nor a
     switch poller that is not polling: those are exactly when it is needed. Switch access port `port` of switch
-    `switch` on, as a /power on does: under its claim (kept: the port is held
-    for SNMP_SWITCH_OFF_AFTER_ON, as after any on) and its lock, and the owed on, if any, removed once the switch
-    confirmed it. Returns {"ref", "at", "owed"}: when the switch answered, and the record it removed (None when there
-    was none). Raises Refused when nothing was sent, SwitchFailed when the switch did not confirm the on (the record,
-    if any, then stays for the switch poller), PoeConfigError and PoeNotABoardPort as the views do."""
+    `switch` on, as a /power on does: under its claim (kept: the port is held for SNMP_SWITCH_OFF_AFTER_ON, as after
+    any on) and its lock, and the owed on, if any, removed once the switch confirmed it. Returns {"ref", "at",
+    "owed"}: when the switch answered, and the record it removed (None when there was none). Raises Refused when
+    nothing was sent, SwitchFailed when the switch did not confirm the on (the record, if any, then stays for the
+    switch poller), PoeConfigError, PoeRequestError and PoeNotABoardPort as the views do."""
     from snmp_switch.views import tell_board_page
 
     ref = _ref(switch, port)
