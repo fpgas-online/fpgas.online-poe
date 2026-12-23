@@ -284,18 +284,22 @@ POLLER_KEY = "snmp_switch:poller:finished"
 POLLER_STAMP_SECONDS = 3600
 
 
-def stamp_poller(t=None):
-    """Note that the switch poller has just finished the owed ons of a poll (finish() returned). A store that does not
-    answer is logged: the poller goes on polling, and poller_alive() then answers False."""
+def stamp_poller(refs, t=None):
+    """Note that the switch poller has just finished the owed ons of a poll (finish() returned) for the ports `refs`:
+    the ones it switches on. A store that does not answer is logged: the poller goes on polling, and poller_alive()
+    then answers False."""
     try:
-        _store().set(POLLER_KEY, time.time() if t is None else t, timeout=POLLER_STAMP_SECONDS)
+        _store().set(POLLER_KEY, {"at": time.time() if t is None else t, "ports": sorted({_where(r) for r in refs})},
+                     timeout=POLLER_STAMP_SECONDS)
     except Exception:
         log.exception("the switch poller's stamp could not be written")
 
 
-def poller_alive(max_age):
-    """Whether the switch poller finished the owed ons of a poll within the last `max_age` seconds: whether a port
-    owed an on now would be switched on. Raises PoeConfigError when the store cannot be asked."""
+def poller_alive(max_age, ref=None):
+    """Whether the switch poller finished the owed ons of a poll within the last `max_age` seconds, and, given `ref`,
+    whether that port was among the ports it covered: whether an on `ref` is owed now would be switched on. The
+    poller reads the switches file once, at its start, so a port the file gained since is not covered. Raises
+    PoeConfigError when the store cannot be asked."""
     try:
         stamp = _store().get(POLLER_KEY)
     except PoeConfigError:
@@ -303,4 +307,8 @@ def poller_alive(max_age):
     except Exception as e:
         log.exception("the switch poller's stamp could not be read")
         raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
-    return isinstance(stamp, (int, float)) and 0 <= time.time() - stamp <= max_age
+    if not isinstance(stamp, dict) or not isinstance(stamp.get("at"), (int, float)):
+        return False
+    if not 0 <= time.time() - stamp["at"] <= max_age:
+        return False
+    return ref is None or _where(ref) in stamp.get("ports", ())

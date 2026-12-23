@@ -18,8 +18,9 @@ and, with Refused and the reason:
 and leave_off() also refuses
 
 - a port that already owes an on (a record of a cycle not yet finished);
-- when the switch poller has not finished the owed ons of a poll within `poller_max_age` seconds: without a live
-  finisher nothing would switch the port back on, so nothing is cut.
+- when the switch poller has not finished the owed ons of a poll within `poller_max_age` seconds, or did not cover
+  this port in it (a port its switches file gained after it started): without a live finisher for the port nothing
+  would switch it back on, so nothing is cut.
 
 switch_on() does neither of those two, on purpose: it is the way back for exactly the case where the finisher did not
 come, a record still owed and the poller perhaps dead, so refusing either would leave no way back. It removes the
@@ -62,11 +63,8 @@ def _claim(ref):
                       f"{wait} s")
 
 
-def owed_on(switch, port):
-    """The on that access port `port` of switch `switch` is owed ({"due", "by", "id"}: the record leave_off() returns
-    the id of), or None. Sends nothing to the switch. Refused, PoeRequestError and PoeNotABoardPort as for
-    leave_off(); PoeConfigError when the store does not answer."""
-    ref = _ref(switch, port)
+def _owed(ref):
+    """owed.owed(ref), a store that does not answer being PoeConfigError."""
     try:
         return owed.owed(ref)
     except PoeConfigError:
@@ -74,6 +72,13 @@ def owed_on(switch, port):
     except Exception as e:
         log.exception("%s: the record of an owed on could not be read", ref)
         raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
+
+
+def owed_on(switch, port):
+    """The on that access port `port` of switch `switch` is owed ({"due", "by", "id"}: the record leave_off() returns
+    the id of), or None. Sends nothing to the switch. Refused, PoeRequestError and PoeNotABoardPort as for
+    leave_off(); PoeConfigError when the store does not answer."""
+    return _owed(_ref(switch, port))
 
 
 def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
@@ -96,16 +101,16 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
 
     ref = _ref(switch, port)
     off_seconds = hold_after(False) if finisher_runs() else OFF_SECONDS
-    if not owed.poller_alive(poller_max_age):
-        raise Refused(f"the switch poller has not finished a poll in the last {poller_max_age} s: nothing would "
-                      f"switch {ref} back on")
+    if not owed.poller_alive(poller_max_age, ref):
+        raise Refused(f"the switch poller has not finished a poll of {ref} in the last {poller_max_age} s: nothing "
+                      f"would switch it back on")
     poe = open_port(ref)  # the configuration is complete before anything is claimed (PoeConfigError)
     _claim(ref)
     try:
         with owed.lock(ref) as held:
             if not held:
                 raise Refused(f"{ref} is being switched at this moment (its lock is taken)")
-            if owed.owed(ref) is not None:  # read under the lock: no cycle writes one while it is held
+            if _owed(ref) is not None:  # read under the lock: no cycle writes one while it is held
                 raise Refused(f"{ref} already owes an on: a power cycle has not finished")
             rec = owed.record(ref, off_seconds, why)
             held.keep()
@@ -147,7 +152,7 @@ def switch_on(switch, port, why):
         with owed.lock(ref) as held:
             if not held:
                 raise Refused(f"{ref} is being switched at this moment (its lock is taken)")
-            rec = owed.owed(ref)
+            rec = _owed(ref)
             held.keep()
             try:
                 on = poe.set(True)
