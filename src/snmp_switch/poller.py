@@ -5,7 +5,9 @@ down (or bounces between two polls) has its DHCP lease released; and on every po
 holds a lease has that lease released, so a lease means "a device on this port answered recently".
 
 One poll reads, per switch, ``sysUpTime`` plus ``ifOperStatus`` and ``ifLastChange`` of each board port in one SNMP
-GET (about 20-50 ms on welland's two switches, measured 14 Oct 2026). Nothing is written to a switch.
+GET (about 20-50 ms on welland's two switches, measured 14 Oct 2026). It writes nothing to a switch. The command that
+runs it (management/commands/switch_poller.py) also runs the finisher of snmp_switch.owed, which switches on ports
+that power cycles left off.
 
 A port is *down* only when its ifOperStatus is present and equal to 2 on a read where every port answered; a
 switch that does not answer, or answers part of the request, gives no state at all for that poll, so a stale or

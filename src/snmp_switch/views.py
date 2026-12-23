@@ -16,6 +16,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 from netgear_switch.errors import NetgearSwitchError
 
+from snmp_switch import owed
 from snmp_switch.policy import hold_after, port_policy, release_toggle_claim, seconds_until_toggle_allowed
 from snmp_switch.release import start_release
 from snmp_switch.switches import (
@@ -34,6 +35,8 @@ log = logging.getLogger(__name__)
 # the view gives up and says the port may be off.
 ON_ATTEMPTS = 3
 ON_RETRY_SECONDS = 1
+# How long a Reset holds the port's power off.
+OFF_SECONDS = .5
 
 # The longest a line for a board page may take. Telling the page is not part of the switch's work: it is bounded so
 # that a channel layer that does not answer cannot hold up an answer, a claim or a lease.
@@ -167,8 +170,8 @@ def status(ref):
 class CycleHeld(Exception):
     """The port was switched a moment ago; `wait` is the seconds until it may be again. Nothing was sent."""
 
-    def __init__(self, ref, wait):
-        super().__init__(f'{ref} was switched a moment ago; try again in {wait} seconds. '
+    def __init__(self, ref, wait, why=None):
+        super().__init__(f'{ref} {why or "was switched a moment ago"}; try again in {wait} seconds. '
                          f'Nothing was sent to the switch')
         self.wait = wait
 
@@ -215,37 +218,24 @@ def _cycle(ref, why=""):
     # Nothing but the switch may come between the off and the on tries: the board page is told at the end.
     lines = [f"snmp: power cycle: {why}"] if why else []
 
-    # Off. If the switch did not take it, the port is most likely still on,
-    # but that is not known: either way the "on" below is still sent.
+    # The on this cycle owes is recorded before the off, under the port's lock, so that if this process dies in
+    # between, the switch poller switches the port on (snmp_switch.owed). The lock keeps the poller out while this
+    # cycle runs.
+    sent = False
     try:
-        off = poe.set(False)
+        with owed.lock(ref) as held:
+            if not held:
+                # the switch poller, or a person's /power, is switching this port
+                raise CycleHeld(ref, owed.BUSY_RETRY_SECONDS, "is being switched at this moment")
+            owed.record(ref, OFF_SECONDS, why or "reset")
+            sent = True
+            off, off_failed, off_taken, on, on_failed = _off_and_on(ref, poe, lines, held.keep)
+            if not on_failed:
+                owed.clear(ref)  # a port the switch confirmed on owes nothing; one that may be off keeps its record
     except Exception:
-        log.exception("%s: switching off failed", ref)
-        off, off_failed = None, True
-    else:
-        off_failed = False
-        lines.append(f"snmp: set power {off}")
-        time.sleep(.5)
-    off_taken = not off_failed and off == "off"
-
-    # On, and not left at one try: a port this view switched off must not
-    # stay off because one answer from the switch went missing.
-    on, on_failed = None, True
-    for attempt in range(ON_ATTEMPTS):
-        if attempt:
-            time.sleep(ON_RETRY_SECONDS)
-        try:
-            on = poe.set(True)
-        except Exception:
-            log.exception("%s: switching on failed (try %d of %d)", ref, attempt + 1, ON_ATTEMPTS)
-            on = None
-        else:
-            on_failed = on != "on"  # None (a port the switch does not list) is not on
-            if on_failed:
-                log.error("%s: the switch answered %r to switching on (try %d of %d)", ref, on, attempt + 1,
-                          ON_ATTEMPTS)
-        if not on_failed:
-            break
+        if not sent:
+            release_toggle_claim(ref)  # nothing was sent to the switch: the claim goes back
+        raise
 
     try:
         if off_taken:
@@ -276,6 +266,46 @@ def _cycle(ref, why=""):
             tell_board_page(ref, line)
 
     return [off, on]
+
+
+def _off_and_on(ref, poe, lines, keep):
+    """Switch `ref` off, wait OFF_SECONDS when the switch answered, and switch it on (ON_ATTEMPTS tries). Returns
+    (off, off_failed, off_taken, on, on_failed); appends the board page's lines to `lines`. `keep()` is called before
+    each switch: it renews the port's lock (snmp_switch.owed)."""
+    # Off. If the switch did not take it, the port is most likely still on,
+    # but that is not known: either way the "on" below is still sent.
+    keep()
+    try:
+        off = poe.set(False)
+    except Exception:
+        log.exception("%s: switching off failed", ref)
+        off, off_failed = None, True
+    else:
+        off_failed = False
+        lines.append(f"snmp: set power {off}")
+        time.sleep(OFF_SECONDS)
+    off_taken = not off_failed and off == "off"
+
+    # On, and not left at one try: a port this view switched off must not
+    # stay off because one answer from the switch went missing.
+    on, on_failed = None, True
+    for attempt in range(ON_ATTEMPTS):
+        if attempt:
+            time.sleep(ON_RETRY_SECONDS)
+        keep()
+        try:
+            on = poe.set(True)
+        except Exception:
+            log.exception("%s: switching on failed (try %d of %d)", ref, attempt + 1, ON_ATTEMPTS)
+            on = None
+        else:
+            on_failed = on != "on"  # None (a port the switch does not list) is not on
+            if on_failed:
+                log.error("%s: the switch answered %r to switching on (try %d of %d)", ref, on, attempt + 1,
+                          ON_ATTEMPTS)
+        if not on_failed:
+            break
+    return off, off_failed, off_taken, on, on_failed
 
 
 # The most characters of a client's user agent or address that are logged.
@@ -349,7 +379,25 @@ def power(ref, request, body):
         return response
 
     try:
-        state = poe.set(on)
+        with owed.lock(ref) as held:
+            if not held:
+                # the switch poller (an on that a power cycle did not finish) or a power cycle is switching this port
+                release_toggle_claim(ref)
+                log_power(ref, on, request, f'rate-limited {owed.BUSY_RETRY_SECONDS}s (port locked)')
+                response = JsonResponse(
+                    {'error': f'{ref} is being switched at this moment; try again in {owed.BUSY_RETRY_SECONDS} seconds. '
+                              f'Nothing was sent to the switch'},
+                    status=429)
+                response['Retry-After'] = str(owed.BUSY_RETRY_SECONDS)
+                return response
+            # A person decides the port's power, so an on that a power cycle still owes it is not done any more. For
+            # an off that goes before the write: an off the switch carried out without answering is not undone. For
+            # an on, only once the switch confirmed it: a failed on keeps the owed on, which the switch poller does.
+            if not on:
+                owed.clear(ref)
+            state = poe.set(on)
+            if on and state == "on":
+                owed.clear(ref)
     except Exception as e:
         # nothing is known to have happened: someone may try again at once
         release_toggle_claim(ref)
