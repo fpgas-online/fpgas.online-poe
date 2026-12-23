@@ -41,7 +41,7 @@ def site(tmp_path, monkeypatch):
     spec = switches.configured_specs()[0]
 
     class Site:
-        told, released, sent = [], [], []
+        told, released, sent, powers = [], [], [], []
         ref = PortRef(2, 5, spec)
 
         @staticmethod
@@ -55,7 +55,8 @@ def site(tmp_path, monkeypatch):
         return real_set(self, on)
 
     monkeypatch.setattr(switches.LibraryPort, "set", recorded_set)
-    monkeypatch.setattr(views, "tell_board_page", lambda ref, line: Site.told.append((ref.port, line)))
+    monkeypatch.setattr(views, "tell_board_page",
+                        lambda ref, line, power=None: Site.told.append((ref.port, line)) or Site.powers.append(power))
     monkeypatch.setattr(views, "release_lease", lambda ref, cause: Site.released.append((ref.port, cause)))
     assert switches.open_port(Site.ref).state() == "on"
     Site.sent.clear()
@@ -79,7 +80,7 @@ def test_leave_off_switches_the_port_off_and_leaves_its_on_to_the_poller(site, c
         done = leave_off.leave_off(2, 5, "finisher test")
     assert site.state() == "off" and site.sent == [(5, False)]
     rec = owed.owed(site.ref)
-    assert rec == {"due": done["due"], "by": "finisher test", "id": done["id"]}
+    assert rec == {"due": done["due"], "by": "finisher test", "id": done["id"], "off_at": done["off_at"]}
     assert done["due"] - done["off_at"] == pytest.approx(views.OFF_SECONDS, abs=1e-6)  # a Reset's, without it
     assert done["ref"] == site.ref
     assert not claimed(site.ref) and not locked(site.ref)  # switch_on() is not held up
@@ -97,10 +98,10 @@ def test_with_the_finisher_setting_the_on_is_due_when_a_resets_would_be(site):
 
 def test_the_poller_switches_on_the_port_it_left_off(site):
     done = leave_off.leave_off(2, 5, "finisher test")
-    assert owed.finish([site.ref], switches.open_port, lambda ref, line: None,
+    assert owed.finish([site.ref], switches.open_port, lambda ref, line, power=None: None,
                        now=done["due"] + owed.FINISH_AFTER - 1) == []  # not yet: the cycle's own on comes first
     assert site.state() == "off"
-    assert owed.finish([site.ref], switches.open_port, lambda ref, line: None,
+    assert owed.finish([site.ref], switches.open_port, lambda ref, line, power=None: None,
                        now=done["due"] + owed.FINISH_AFTER) == [(site.ref, "on")]
     assert site.state() == "on" and owed.owed(site.ref) is None
 
@@ -202,7 +203,7 @@ def test_an_off_the_switch_refused_keeps_the_record_for_the_poller_to_remove(sit
     with pytest.raises(SwitchFailed, match="answered 'on' to the off"):
         leave_off.leave_off(2, 5, "finisher test")
     assert owed.owed(site.ref) is not None and not claimed(site.ref)
-    assert owed.finish([site.ref], switches.open_port, lambda ref, line: None,
+    assert owed.finish([site.ref], switches.open_port, lambda ref, line, power=None: None,
                        now=owed.now() + 60) == [(site.ref, "was-on")]
 
 
@@ -317,9 +318,14 @@ def test_a_stamp_of_the_old_shape_is_not_a_live_poller(site):
 
 
 def test_record_reads_under_the_lock_refuse_when_the_store_does_not_answer(site, monkeypatch):
-    def broken(ref):
-        raise ConnectionError("redis gone")
-    monkeypatch.setattr(owed, "owed", broken)
+    store = caches["poe-rate-limit"]
+    real_get = store.get
+
+    def broken(key, *args, **kwargs):
+        if key == owed.record_key(site.ref):
+            raise ConnectionError("redis gone")  # the record's read alone: the claim and the lock still work
+        return real_get(key, *args, **kwargs)
+    monkeypatch.setattr(store, "get", broken)
     with pytest.raises(switches.PoeConfigError, match="not answering"):
         leave_off.leave_off(2, 5, "finisher test")
     with pytest.raises(switches.PoeConfigError, match="not answering"):
@@ -342,7 +348,8 @@ def test_owed_on_reads_the_record_and_sends_nothing(site):
     assert leave_off.owed_on(2, 5) is None
     done = leave_off.leave_off(2, 5, "finisher test")
     site.sent.clear()
-    assert leave_off.owed_on(2, 5) == {"due": done["due"], "by": "finisher test", "id": done["id"]}
+    assert leave_off.owed_on(2, 5) == {"due": done["due"], "by": "finisher test", "id": done["id"],
+                                       "off_at": done["off_at"]}
     assert site.sent == []
 
 
@@ -360,3 +367,30 @@ def test_owed_on_refuses_when_the_store_does_not_answer(site, monkeypatch):
     monkeypatch.setattr(owed, "_store", lambda: Broken())
     with pytest.raises(switches.PoeConfigError, match="not answering"):
         leave_off.owed_on(2, 5)
+
+
+# --- what a board page can state (site issues 303 to 305) ----------------------------------------------------------
+
+def test_leave_off_and_switch_on_by_hand_tell_the_power_as_data_and_keep_the_cycle(site):
+    done = leave_off.leave_off(2, 5, "finisher test")
+    assert site.powers == [{"event": "off", "at": done["off_at"], "due": done["due"]}]
+    assert owed.owed(site.ref)["off_at"] == done["off_at"]
+    back = leave_off.switch_on(2, 5, "by hand")
+    assert site.powers[-1] == {"event": "on", "at": back["at"], "by": "hand"}
+    assert owed.last_cycle(site.ref) == {"off_at": done["off_at"], "on_at": back["at"], "by": "hand",
+                                         "why": "finisher test", "id": done["id"]}
+
+
+def test_switch_on_with_no_owed_on_keeps_no_cycle_and_ends_an_earlier_one(site):
+    owed.finished(site.ref, {"by": "reset", "id": "abc", "off_at": 1.0}, 2.0, owed.BY_RESET)
+    switches.open_port(site.ref).set(False)
+    leave_off.switch_on(2, 5, "by hand")
+    assert owed.last_cycle(site.ref) is None  # a person decided the power since: the earlier on is old news
+
+
+def test_an_on_by_hand_the_switch_did_not_confirm_keeps_nothing(site, monkeypatch):
+    leave_off.leave_off(2, 5, "finisher test")
+    monkeypatch.setattr(switches.LibraryPort, "set", lambda self, on: "off")
+    with pytest.raises(SwitchFailed):
+        leave_off.switch_on(2, 5, "by hand")
+    assert owed.last_cycle(site.ref) is None and owed.owed(site.ref) is not None

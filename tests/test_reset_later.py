@@ -54,7 +54,7 @@ def test_the_on_comes_at_its_time_and_is_told_with_its_time(later):
     assert 9 <= later.slept[0] <= 10  # it waited until the on was due
     assert later.sent == [("9", "off"), ("9", "on")] and later.state["9"] == "on"
     assert owed.owed(REF) is None
-    assert re.fullmatch(f"snmp: set power on at {TIME}", later.told[-1][1])
+    assert re.fullmatch(f"snmp: set power on at {TIME}, by the Reset", later.told[-1][1])
 
 
 def test_the_off_lasts_the_setting(later):
@@ -129,7 +129,7 @@ def test_the_sites_own_cycle_stays_in_its_call_with_the_longer_off(later):
     lines = [line for _, line in later.told]
     assert lines[0] == "snmp: power cycle: why"
     assert re.fullmatch(f"snmp: set power off at {TIME}; on due at {TIME}", lines[1])
-    assert re.fullmatch(f"snmp: set power on at {TIME}", lines[2])
+    assert re.fullmatch(f"snmp: set power on at {TIME}, by the site.s power cycle \\(why\\)", lines[2])
 
 
 def test_without_the_setting_a_reset_is_as_before(site):  # noqa: F811

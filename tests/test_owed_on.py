@@ -32,7 +32,7 @@ def site(monkeypatch):
     policy.OFFERED.clear()
     policy.OFFERED.add((None, 9))
     policy.ASKED.clear()
-    switch = types.SimpleNamespace(sent=[], state={"9": "on", "8": "on"}, told=[], fail_on=None)
+    switch = types.SimpleNamespace(sent=[], state={"9": "on", "8": "on"}, told=[], fail_on=None, powers=[])
 
     async def get_state(**params):
         return {"state": switch.state[params["port"]]}
@@ -50,12 +50,20 @@ def site(monkeypatch):
     monkeypatch.setattr(switches, "snmp_get_state", get_state)
     monkeypatch.setattr(switches, "snmp_set_state", set_state)
     monkeypatch.setattr(views.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(views, "tell_board_page", lambda ref, line: switch.told.append((ref.port, line)))
+    def told(ref, line, power=None):
+        switch.told.append((ref.port, line))
+        if power is not None:
+            switch.powers.append((ref.port, power))
+    monkeypatch.setattr(views, "tell_board_page", told)
     return switch
 
 
 def finish(switch, now=None, refs=(REF, OTHER)):
-    return owed.finish(refs, switches.open_port, lambda ref, line: switch.told.append((ref.port, line)), now=now)
+    def told(ref, line, power=None):
+        switch.told.append((ref.port, line))
+        if power is not None:
+            switch.powers.append((ref.port, power))
+    return owed.finish(refs, switches.open_port, told, now=now)
 
 
 def post(path, body):
@@ -431,7 +439,7 @@ def test_the_watchdog_is_fed_after_each_port_the_finisher_acted_on(site, monkeyp
     with pytest.raises(Killed):
         post("/toggle", {"port": "9"})
     fed = []
-    done = owed.finish((REF, OTHER), switches.open_port, lambda ref, line: None, now=time.time() + 60,
+    done = owed.finish((REF, OTHER), switches.open_port, lambda ref, line, power=None: None, now=time.time() + 60,
                        keepalive=lambda: fed.append(1))
     assert done == [(REF, "on")] and fed == [1]
 
@@ -468,6 +476,6 @@ def test_the_watchdog_is_fed_after_a_port_the_finisher_could_not_switch(site, mo
         post("/toggle", {"port": "9"})
     site.fail_on = TimeoutError("no answer")
     fed = []
-    assert owed.finish((REF,), switches.open_port, lambda ref, line: None, now=time.time() + 60,
+    assert owed.finish((REF,), switches.open_port, lambda ref, line, power=None: None, now=time.time() + 60,
                        keepalive=lambda: fed.append(1)) == []
     assert fed == [1]
