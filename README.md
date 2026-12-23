@@ -163,6 +163,34 @@ tool) less than 15 minutes after a cycle that died. That port is switched on aga
 The fleet watchdog's own power cycle writes no record. If it cuts a port that still holds a dead cycle's record, the
 poller may switch that port on before the watchdog does, which only makes the watchdog's off shorter.
 
+After each poll whose owed ons it checked, the poller writes the time in the same store. `owed.poller_alive(max_age)`
+says whether that happened within the last `max_age` seconds: whether a port owed an on now would be switched on.
+
+#### Proving the poller on a live gateway
+
+`snmp_switch/leave_off.py` is a test tool for the poller. It does a power cycle's first half alone. It is for a
+port that no visitor can be using. It has no command here: the site's own command checks who is on the port (the
+machine there carries the label it was given, is not offered, has no boards and is not held), then calls it.
+
+- `leave_off(switch, port, why, poller_max_age=10)` takes the port's claim and lock, writes the record and sends the
+  off. It then gives the lock and the claim back and returns `{"ref", "off_at", "due", "id", "by"}`. The on is due
+  at the switch's answer plus what a Reset's off lasts on that host (half a second, or `SNMP_SWITCH_ON_AFTER_OFF`
+  where `SNMP_SWITCH_OWED_ON_FINISHER` is `True`). The poller switches the port on 15 seconds after that. The board
+  page gets `snmp: set power off at HH:MM:SS UTC; on due at HH:MM:SS UTC, from the switch poller (<why>)`.
+- `switch_on(switch, port, why)` is the way back by hand. It switches the port on, as `power` does: under its claim,
+  which it keeps for the hold after an on, and its lock. It removes the record once the switch confirms. It works
+  with no poller and no record. The board page gets `snmp: set power on at HH:MM:SS UTC, by hand (<why>)`.
+
+Both raise `leave_off.Refused`, and send nothing, for:
+- no switch named (the legacy single switch has no poller);
+- a port that is not an access port;
+- a port whose hold has not run out;
+- a port whose lock is taken.
+
+`leave_off` also refuses a port that already owes an on, and a poller that has not finished a poll within
+`poller_max_age` seconds. `leave_off.SwitchFailed` says the switch did not confirm. The record then stays, and the
+poller reads the port and switches it on or removes the record.
+
 ## The switch poller
 
 `manage.py switch_poller` (the site's Django project; a systemd service on the gateway) watches every board port
