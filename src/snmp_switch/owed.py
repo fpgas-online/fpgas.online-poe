@@ -31,7 +31,7 @@ import logging
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 
 from django.conf import settings
 from django.core.cache import caches
@@ -81,17 +81,30 @@ def lock_key(ref):
 
 
 def record(ref, off_seconds, by):
-    """Record that a cycle owes `ref` an on `off_seconds` from now. `by` says which cycle, for the log. Raises when the
-    store cannot take it: a cycle must not switch a port off with nothing to switch it back on."""
-    due = time.time() + off_seconds
+    """Record that a cycle owes `ref` an on `off_seconds` from now, and return the record ({"due", "by", "id"}). `by`
+    says which cycle, for the log; `id` tells this cycle's record from a later one. Raises when the store cannot take
+    it: a cycle must not switch a port off with nothing to switch it back on."""
+    rec = {"due": time.time() + off_seconds, "by": by, "id": uuid.uuid4().hex}
     try:
-        _store().set(record_key(ref), {"due": due, "by": by},
-                     timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
+        _store().set(record_key(ref), rec, timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
     except PoeConfigError:
         raise
     except Exception as e:
         log.exception("%s: the on that a power cycle owes could not be recorded", ref)
         raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
+    return rec
+
+
+def reschedule(ref, rec, due):
+    """Move `rec` (this cycle's record) to `due`: its off was confirmed later than the record was written. A store
+    that does not answer is logged: the record then stays at its earlier time, and only the switch poller's on (at
+    its time + FINISH_AFTER) comes sooner."""
+    moved = dict(rec, due=due)
+    try:
+        _store().set(record_key(ref), moved, timeout=max(0, due - time.time()) + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
+    except Exception:
+        log.exception("%s: the record of an owed on could not be moved to its time", ref)
+    return moved
 
 
 def clear(ref):
@@ -144,9 +157,9 @@ class Lock:
             log.exception("%s: the owed-on lock could not be given back; it runs out in %d s", self.ref, LOCK_SECONDS)
 
 
-@contextmanager
-def lock(ref):
-    """Hold `ref`'s lock while the block runs; yields a Lock, false when not taken: someone else is switching."""
+def take(ref):
+    """Try to take `ref`'s lock: a Lock, false when not taken (someone else is switching). The caller gives it back
+    (Lock.give_back); lock() does that for a block."""
     store = _store()
     token = uuid.uuid4().hex
     try:
@@ -154,7 +167,13 @@ def lock(ref):
     except Exception as e:
         log.exception("%s: the owed-on lock could not be taken", ref)
         raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
-    held = Lock(store, ref, token if taken else None)
+    return Lock(store, ref, token if taken else None)
+
+
+@contextmanager
+def lock(ref):
+    """Hold `ref`'s lock while the block runs; yields a Lock, false when not taken: someone else is switching."""
+    held = take(ref)
     try:
         yield held
     finally:
@@ -237,10 +256,21 @@ def _finish_one(ref, rec, open_port, tell, t):
         clear(ref)
         log.warning("%s: switched on by the switch poller: the power cycle (%s) owed it an on since %s and did "
                     "not finish", ref, rec["by"], _at(rec["due"]))
-        tell(ref, f"snmp: set power on at {_at(time.time())}, by the switch poller: the power cycle's own on "
+        tell(ref, f"snmp: set power on at {clock()}, by the switch poller: the power cycle's own on "
                   f"did not come")
         return "on"
 
 
 def _at(epoch):
     return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def now():
+    """The time (time.time()), for the views: their tests replace their `time` with one that only sleeps."""
+    return time.time()
+
+
+def clock(epoch=None):
+    """A time for a board page's status log, "HH:MM:SS UTC": the page gives every clock in UTC, whatever the gateway's
+    own zone."""
+    return datetime.fromtimestamp(time.time() if epoch is None else epoch, timezone.utc).strftime("%H:%M:%S UTC")
