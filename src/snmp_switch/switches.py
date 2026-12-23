@@ -225,13 +225,15 @@ def switch_community(spec):
     return community
 
 
-def library_switch(spec, snmp_client=None):
-    """A SyncSwitch for the switch `spec` describes. `snmp_client` replaces
-    the library's default read client (a reader that wants its own timeout)."""
+def library_switch(spec, snmp_client=None, snmp_write_client=None):
+    """A SyncSwitch for the switch `spec` describes. `snmp_client` and
+    `snmp_write_client` replace the library's default read and write clients
+    (a caller that wants its own timeout)."""
     community = switch_community(spec)
     # one community serves both read and write on these switches; SyncSwitch
     # wants it under both names or refuses to write (see switch_setup.cli)
     return SyncSwitch(get_model(spec.model), spec.mgmt_host, snmp_client=snmp_client,
+                      snmp_write_client=snmp_write_client,
                       snmp_community=community, snmp_write_community=community)
 
 

@@ -31,7 +31,7 @@ from netgear_switch.transport.sync.snmp_netsnmp_cli import NetsnmpCliClient
 from snmp_switch import gateway, owed
 from snmp_switch.poller import OUTAGE_LOG_SECONDS, Poller, board_ports, duration, request_oids
 from snmp_switch.release import release_port_lease
-from snmp_switch.switches import PortRef, configured_specs, open_port, switch_community
+from snmp_switch.switches import LibraryPort, PortRef, configured_specs, library_switch, switch_community
 
 log = logging.getLogger(__name__)
 
@@ -230,17 +230,25 @@ class Command(BaseCommand):
 
 def finisher(specs):
     """The poller's second job (snmp_switch.owed): switch on a board port that a power cycle left off because the
-    process doing it died. Called after each poll; a failure is logged and the polling goes on."""
+    process doing it died. Called after each poll; a failure is logged and the polling goes on. It speaks to the
+    switches through clients with the poller's own short timeout and no retry, so that a switch that does not answer
+    holds up a poll by seconds, not minutes; a port not switched on is tried again on the next poll."""
     from snmp_switch.views import tell_board_page  # the board pages' channel layer, as the views tell them
 
-    refs = [PortRef(spec.index, port) for spec in specs for port in board_ports(spec)]
+    refs = [PortRef(spec.index, port, spec) for spec in specs for port in board_ports(spec)]
 
     def finish():
         try:
-            owed.finish(refs, open_port, tell_board_page)
+            owed.finish(refs, open_port_briefly, tell_board_page, keepalive=lambda: notify("WATCHDOG=1"))
         except Exception:
             log.exception("the owed ons of power cycles could not be checked; tried again next poll")
     return finish
+
+
+def open_port_briefly(ref):
+    """`ref`'s port (a per-port-VLAN switch's), read and written with SNMP_TIMEOUT and no retry."""
+    client = NetsnmpCliClient(ref.spec.mgmt_host, switch_community(ref.spec), timeout=SNMP_TIMEOUT, retries=0)
+    return LibraryPort(library_switch(ref.spec, snmp_client=client, snmp_write_client=client), ref.port)
 
 
 def run(poller, period, polls=None, sleep=time.sleep, clock=time.monotonic, broker=None, finish=None):
