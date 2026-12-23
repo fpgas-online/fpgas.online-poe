@@ -81,7 +81,7 @@ an open endpoint by default.
 | `SNMP_SWITCH_RATE_LIMIT_CACHE` | Alias in `CACHES` of the store that holds a port after each switch. It must be shared by every process serving the views (redis, memcached, the database), not per-process memory. Required for `/snmp/toggle` and `/snmp/power`. |
 | `SNMP_SWITCH_ON_AFTER_OFF` | Seconds a port is held after it was switched off, before it may be switched (on) again. Optional, default 10. |
 | `SNMP_SWITCH_OFF_AFTER_ON` | Seconds a port is held after it was switched on or power-cycled (a cycle ends on), before it may be switched (off, or cycled) again. Optional, default 60. |
-| `SNMP_SWITCH_OWED_ON_FINISHER` | `True` on a host whose switch poller finishes the on a power cycle owes (see "The on a power cycle owes its port"); fpgas.online-infra sets it where the poller runs. Then a power cycle holds the power off for `SNMP_SWITCH_ON_AFTER_OFF` instead of half a second, its hold lasts that off plus `SNMP_SWITCH_OFF_AFTER_ON`, and `toggle` answers once the off is confirmed and leaves the on to a thread (below). Optional, default `False`; anything but `True` or `False` refuses every request (503). |
+| `SNMP_SWITCH_OWED_ON_FINISHER` | `True` on a host whose switch poller finishes the on a power cycle owes (see "The on a power cycle owes its port"); fpgas.online-infra sets it where the poller runs. Then a power cycle holds the power off for `SNMP_SWITCH_ON_AFTER_OFF` instead of half a second, its hold lasts that off plus `SNMP_SWITCH_OFF_AFTER_ON`, and `toggle` answers once the off is confirmed and leaves the on to a thread (below). Optional, default `False`; anything but `True` or `False` refuses `toggle`, `power`, `link` and `cycle_port` (503; `status` still answers). |
 
 The wait depends on what was done last, and there is no other limit (Tim, 17 Oct 2026: "The time delay between power off to power on should be ~10 seconds. The time delay from power on -> power off should be ~60 seconds."). The single interval that came before, `SNMP_SWITCH_TOGGLE_INTERVAL`, is refused by name (503) so that a site still setting it hears about it.
 
@@ -134,7 +134,8 @@ only once the switch confirmed the on; a failed on keeps it, and the poller swit
 held, `toggle` and `power` answer 429 ("is being switched at this moment"), with `Retry-After: 5`, and send nothing.
 
 Where `SNMP_SWITCH_OWED_ON_FINISHER` is `True`, a `toggle` sends the off, and once the switch confirms it answers
-`{"<port>": ["off", "pending"]}`. It gives the lock back and leaves the on to a thread of the same process, one the
+`{"<port>": ["off", "pending"]}`. The off lasts `SNMP_SWITCH_ON_AFTER_OFF` from the switch's answer, however long that
+took: the record is moved to that time. It gives the lock back and leaves the on to a thread of the same process, one the
 interpreter waits for, so a gentle restart still switches the port on. At the record's time the thread takes the lock
 again and switches the port on, but only if the record is still this cycle's own: a `power` since (which needs the
 port's hold cleared first) or the switch poller has decided otherwise. The board page gets
