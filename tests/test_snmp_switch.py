@@ -625,13 +625,13 @@ WHY = "the FPGA did not restart with its Pi"
 
 def test_cycle_port_power_cycles_an_access_port_without_asking_the_policy(switch_2, monkeypatch, caplog):
     said = []
-    monkeypatch.setattr("snmp_switch.views.tell_board_page", lambda ref, line: said.append((ref.switch, ref.port, line)))
+    monkeypatch.setattr("snmp_switch.views.tell_board_page", lambda ref, line, power=None: said.append((ref.switch, ref.port, line)))
     with caplog.at_level(logging.INFO, "snmp_switch.views"):
         assert views.cycle_port(2, OTHER_PORT, WHY) == ["off", "on"]  # a port the policy does not offer
     assert policy.ASKED == []
     assert switch_2.state.poe[OTHER_PORT].admin is True
     assert said[0] == (2, OTHER_PORT, f"snmp: power cycle: {WHY}")
-    assert [line for *_, line in said[1:]] == ["snmp: set power off", "snmp: set power on"]
+    assert [line for *_, line in said[1:]] == ["snmp: set power off", f"snmp: set power on, by the site's power cycle ({WHY})"]
     assert WHY in caplog.text and "result=['off', 'on']" in caplog.text
 
 
@@ -891,6 +891,27 @@ def received(group, action):
         async_to_sync(layer.group_discard)(group, channel)
 
 
+def received_messages(group, action):
+    """As received(), the whole messages: their "power" too."""
+    layer = get_channel_layer()
+    channel = async_to_sync(layer.new_channel)()
+    async_to_sync(layer.group_add)(group, channel)
+    action()
+
+    async def drain():
+        out = []
+        while True:
+            try:
+                out.append(await asyncio.wait_for(layer.receive(channel), timeout=0.2))
+            except asyncio.TimeoutError:
+                return out
+
+    try:
+        return async_to_sync(drain)()
+    finally:
+        async_to_sync(layer.group_discard)(group, channel)
+
+
 @pytest.fixture()
 def no_release(monkeypatch):
     started = []
@@ -901,7 +922,19 @@ def no_release(monkeypatch):
 def test_a_reset_reaches_the_board_page_that_listens_for_it(switch_2, no_release, monkeypatch):
     monkeypatch.setattr(views.time, "sleep", lambda seconds: None)
     messages = received(f"pistat_pi-sw2-p{PORT}", lambda: post("/toggle", {"switch": 2, "port": PORT}))
-    assert messages == ["snmp: set power off", "snmp: set power on"]
+    assert messages == ["snmp: set power off", "snmp: set power on, by the Reset"]
+
+
+def test_a_resets_messages_carry_what_happened_to_the_power_as_data(switch_2, no_release, monkeypatch):
+    """Through the channel layer, as a board page gets them: the off and the on with their times and who, in "power";
+    no "status", which the pages act on."""
+    monkeypatch.setattr(views.time, "sleep", lambda seconds: None)
+    before = time.time()
+    off, on = received_messages(f"pistat_pi-sw2-p{PORT}", lambda: post("/toggle", {"switch": 2, "port": PORT}))
+    assert off["message"] == "snmp: set power off" and set(off) == {"type", "message", "power"}
+    assert off["power"]["event"] == "off" and set(off["power"]) == {"event", "at"}  # no due: no on owed at a time
+    assert on["power"] == {"event": "on", "at": on["power"]["at"], "by": "reset"}
+    assert before <= off["power"]["at"] <= on["power"]["at"] <= time.time()
 
 
 def test_a_reset_is_not_heard_on_the_other_switchs_port(switch_2, no_release, monkeypatch):
@@ -1332,11 +1365,11 @@ def test_the_board_page_is_told_only_after_the_switch_is_done(scripted, no_relea
     port = scripted("off", "on")
     real_set = port.set
     port.set = lambda on: (seen.append(("switch", on)), real_set(on))[1]
-    monkeypatch.setattr(views, "tell_board_page", lambda ref, line: seen.append(("page", line)))
+    monkeypatch.setattr(views, "tell_board_page", lambda ref, line, power=None: seen.append(("page", line)))
     views.cycle_port(2, PORT, WHY)
     assert seen == [("switch", False), ("switch", True),
                     ("page", f"snmp: power cycle: {WHY}"), ("page", "snmp: set power off"),
-                    ("page", "snmp: set power on")]
+                    ("page", f"snmp: set power on, by the site's power cycle ({WHY})")]
 
 
 # --- no community: nothing is claimed, whichever view ------------------------------------------------------------

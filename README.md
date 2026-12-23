@@ -120,6 +120,59 @@ confirmed) and after a `power` to off, the view starts the gateway's `fpgas-rele
 fpgas.online-infra's `pxe` role) for the port, through sudo, in the background. Off unless the site sets
 `SNMP_SWITCH_LEASE_RELEASE = True` (`snmp_switch/release.py`).
 
+### What a board page can state of a power cycle
+
+Every on line says who switched the port on (fpgas.online-site issue 305):
+
+| Who | Where the poller finishes owed ons | Elsewhere |
+|---|---|---|
+| A Reset's own on | `snmp: set power on at HH:MM:SS UTC, by the Reset` | `snmp: set power on, by the Reset` |
+| The site's power cycle (`cycle_port`) | `snmp: set power on at HH:MM:SS UTC, by the site's power cycle (<why>)` | `snmp: set power on, by the site's power cycle (<why>)` |
+| The switch poller | `snmp: set power on at HH:MM:SS UTC, by the switch poller: the power cycle's own on did not come` | |
+| By hand (`leave_off.switch_on`) | `snmp: set power on at HH:MM:SS UTC, by hand (<why>)` | |
+
+An on the switch did not confirm gets `snmp: the switch did not confirm switching the power back on at HH:MM:SS UTC;
+the switch poller tries again`, or, where no poller finishes owed ons, `snmp: the switch did not confirm switching the
+power back on`.
+
+The messages of a cycle's lines (a Reset, `cycle_port`, the poller, `leave_off`) also carry what happened to the power
+as data, in one key, `power` (issue 304). Times are seconds since the epoch, taken when the switch answered:
+
+- the off: `{"event": "off", "at": <time>, "due": <time>}`, with `due` only where an on is owed at a time (the poller
+  finishes owed ons);
+- an on: `{"event": "on", "at": <time>, "by": "reset" | "cycle" | "poller" | "hand"}`;
+- an on the switch did not confirm: `{"event": "on-failed", "at": <time>}`.
+
+There is no new `status`: the pages act on `status`. The other lines (`snmp: power cycle: <why>`, a `power` request's,
+`link`'s) carry no `power`.
+
+After the on, the cycle is kept for 15 minutes (`owed.KEEP_FINISHED`, issue 303), in the same store, so a page loaded
+later can say when the power came back and who switched it on. `owed.last_cycle(ref)` gives `{"off_at", "on_at", "by",
+"why", "id"}`, or `None`:
+
+- `off_at` is the off the switch confirmed. The owed record notes it there (`off_at`, also in `leave_off.owed_on`).
+  It is `None` for a cycle whose off was never confirmed, for example one whose process died before the switch
+  answered and which the poller finished;
+- it is written only once the switch confirmed the on: by the Reset's thread, by a cycle in its request, by the poller,
+  or by `leave_off.switch_on` for the cycle it finishes. An on the switch did not confirm, a port the poller found on,
+  and a cut the switch refused keep nothing;
+- it is removed by the next cycle's owed record (before it is written: a cycle whose store cannot remove it is refused,
+  as one whose record cannot be written), by every `power` request that gets past the port's hold and lock, whatever
+  the switch then answers (a person decided the port's power since), by a `switch_on` with no owed on, and by running
+  out;
+- a cycle whose off the switch did not answer but whose on it confirmed is kept with `off_at` `None`: the power may
+  have been cut, and it was switched on.
+
+`owed.owed(ref)` and `owed.last_cycle(ref)` take a `PortRef` (`snmp_switch.switches.requested_port({"port": p,
+"switch": s})`) and raise `PoeConfigError` when the store does not answer. A kept cycle that cannot be written after
+a confirmed on, or removed by a `power` request or a `switch_on`, is logged: a page then says nothing of that on, or
+names an on that did happen. A new cycle that cannot remove it is refused (above).
+
+The fleet watchdog's own power cycles (`fpgas-fleet-watchdog`) are not poe's: they write no owed record and no kept
+cycle, and send no line with `power`. A page shows nothing of them. Nor do they remove a kept cycle, and neither does
+a cut made outside poe (the switch's own interface): `last_cycle` is the last poe cycle that ended within
+`KEEP_FINISHED`, not the last time the port's power came back.
+
 ### The on a power cycle owes its port
 
 A `toggle` or `cycle_port` switches the port off and then on. Before the off it writes, in the store of the ports'
@@ -139,11 +192,12 @@ took: the record is moved to that time. It gives the lock back and leaves the on
 interpreter waits for, so a gentle restart still switches the port on. At the record's time the thread takes the lock
 again and switches the port on, but only if the record is still this cycle's own: a `power` since (which needs the
 port's hold cleared first) or the switch poller has decided otherwise. The board page gets
-`snmp: set power off at HH:MM:SS UTC; on due at HH:MM:SS UTC` after the off, then `snmp: set power on at HH:MM:SS UTC`, or, if
+`snmp: set power off at HH:MM:SS UTC; on due at HH:MM:SS UTC` after the off, then `snmp: set power on at HH:MM:SS UTC, by the Reset`, or, if
 the switch does not confirm the on, `snmp: the switch did not confirm switching the power back on at HH:MM:SS UTC; the
 switch poller tries again`. The hold is then given back and the record stays for the poller. An off the switch did
 not take is answered at once, as before (the on is sent in the request, and a 502 says what is known).
-`cycle_port` stays in its call: the same longer off and timed lines, with `["off", "on"]` once it is done.
+`cycle_port` stays in its call: the same longer off and timed lines, with `["off", "on"]` once it is done. Its on
+line says `by the site's power cycle (<why>)`.
 
 If the process running the cycle dies between the off and the on, the switch poller (below) switches the port on
 (`snmp_switch/owed.py`), through clients with its own 2-second timeout and no retry:

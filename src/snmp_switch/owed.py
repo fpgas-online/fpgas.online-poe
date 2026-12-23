@@ -57,6 +57,13 @@ LOCK_SECONDS = 90
 BUSY_RETRY_SECONDS = 5
 # A record is kept this much longer than GIVE_UP_AFTER, so the finisher still sees it to abandon it.
 KEEP_AFTER_GIVE_UP = 3600
+# How long the record of a finished cycle ({"off_at", "on_at", "by", "why", "id"}: finished(), last_cycle()) is kept
+# after its on: longer than a board takes to boot and be checked, so a page loaded during that time can say when the
+# power came back and who switched it on.
+KEEP_FINISHED = 15 * 60
+# Who switched a port on again, in a finished cycle's "by" and a board page message's power["by"]: the Reset's (or a
+# cycle's) own on, the site's power cycle (views.cycle_port), the switch poller, or by hand (leave_off.switch_on).
+BY_RESET, BY_CYCLE, BY_POLLER, BY_HAND = "reset", "cycle", "poller", "hand"
 
 
 def _store():
@@ -80,26 +87,38 @@ def lock_key(ref):
     return f"snmp_switch:owed-on-lock:{_where(ref)}"
 
 
+def finished_key(ref):
+    return f"snmp_switch:finished:{_where(ref)}"
+
+
+def _refused(e):
+    return PoeConfigError("PoE control is refused: the store of the ports' holds is not answering")
+
+
 def record(ref, off_seconds, by):
-    """Record that a cycle owes `ref` an on `off_seconds` from now, and return the record ({"due", "by", "id"}). `by`
-    says which cycle, for the log; `id` tells this cycle's record from a later one. Raises when the store cannot take
-    it: a cycle must not switch a port off with nothing to switch it back on."""
-    rec = {"due": time.time() + off_seconds, "by": by, "id": uuid.uuid4().hex}
+    """Record that a cycle owes `ref` an on `off_seconds` from now, and return the record ({"due", "by", "id",
+    "off_at"}). `by` says which cycle, for the log; `id` tells this cycle's record from a later one; `off_at` is None
+    until the switch confirms the off (reschedule). Removes the port's finished cycle (finished()) first: a page must
+    not say "switched on again" beside an on that is owed. Raises when the store cannot do either: a cycle must not
+    switch a port off with nothing to switch it back on, nor beside an earlier cycle's end."""
+    rec = {"due": time.time() + off_seconds, "by": by, "id": uuid.uuid4().hex, "off_at": None}
     try:
-        _store().set(record_key(ref), rec, timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
+        store = _store()
+        store.delete(finished_key(ref))
+        store.set(record_key(ref), rec, timeout=off_seconds + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
     except PoeConfigError:
         raise
     except Exception as e:
         log.exception("%s: the on that a power cycle owes could not be recorded", ref)
-        raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
+        raise _refused(e) from e
     return rec
 
 
-def reschedule(ref, rec, due):
-    """Move `rec` (this cycle's record) to `due`: its off was confirmed later than the record was written. A store
-    that does not answer is logged: the record then stays at its earlier time, and only the switch poller's on (at
-    its time + FINISH_AFTER) comes sooner."""
-    moved = dict(rec, due=due)
+def reschedule(ref, rec, due, off_at):
+    """Move `rec` (this cycle's record) to `due`, and note `off_at`, when the switch confirmed the off: the off was
+    confirmed later than the record was written. A store that does not answer is logged: the record then stays at its
+    earlier time, without its off_at, and only the switch poller's on (at its time + FINISH_AFTER) comes sooner."""
+    moved = dict(rec, due=due, off_at=off_at)
     try:
         _store().set(record_key(ref), moved, timeout=max(0, due - time.time()) + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
     except Exception:
@@ -117,8 +136,49 @@ def clear(ref):
 
 
 def owed(ref):
-    """The record for `ref` ({"due", "by"}), or None."""
-    return _store().get(record_key(ref))
+    """The record for `ref` ({"due", "by", "id", "off_at"}), or None. PoeConfigError when the store does not
+    answer."""
+    try:
+        return _store().get(record_key(ref))
+    except PoeConfigError:
+        raise  # no store configured: its own words
+    except Exception as e:
+        log.exception("%s: the record of an owed on could not be read", ref)
+        raise _refused(e) from e
+
+
+def finished(ref, rec, on_at, by):
+    """Keep, for KEEP_FINISHED, that the cycle of `rec` (its owed record) ended with the switch confirming its on at
+    `on_at`, switched on by `by` (BY_RESET, BY_CYCLE, BY_POLLER or BY_HAND). Only called once the switch confirmed the
+    on: an on that did not happen is never kept. A store that does not answer is logged: a page then says nothing of
+    the on, which is never untrue."""
+    kept = {"off_at": rec.get("off_at"), "on_at": on_at, "by": by, "why": rec["by"], "id": rec["id"]}
+    try:
+        _store().set(finished_key(ref), kept, timeout=KEEP_FINISHED)
+    except Exception:
+        log.exception("%s: the end of a power cycle could not be kept", ref)
+
+
+def forget_finished(ref):
+    """Remove `ref`'s finished cycle: a person decided the port's power (a /power request past its hold and lock, or
+    switch_on with no owed on). A store that does not answer is logged."""
+    try:
+        _store().delete(finished_key(ref))
+    except Exception:
+        log.exception("%s: the end of a power cycle could not be removed", ref)
+
+
+def last_cycle(ref):
+    """The cycle of `ref` that ended within KEEP_FINISHED with the switch confirming its on: {"off_at" (None when the
+    switch never confirmed its off), "on_at", "by" (BY_RESET, BY_CYCLE, BY_POLLER or BY_HAND), "why", "id"}, times in
+    seconds since the epoch; None when there is none. PoeConfigError when the store does not answer."""
+    try:
+        return _store().get(finished_key(ref))
+    except PoeConfigError:
+        raise  # no store configured: its own words
+    except Exception as e:
+        log.exception("%s: the end of a power cycle could not be read", ref)
+        raise _refused(e) from e
 
 
 class Lock:
@@ -187,8 +247,8 @@ def finish(refs, open_port, tell, now=None, keepalive=None):
     """The finisher's work for one poll: for each port of `refs` with a record whose cycle should have finished,
     switch it on (or remove the record of a port already on), or abandon a record past GIVE_UP_AFTER.
 
-    `open_port(ref)` gives the port (state(), set(on)), through clients with short timeouts; `tell(ref, line)` puts a
-    line in the board page's status log; `keepalive()`, when given, is called after each port with a record (the
+    `open_port(ref)` gives the port (state(), set(on)), through clients with short timeouts; `tell(ref, line,
+    power=None)` puts a line in the board page's status log, with its `power` data (views.tell_board_page); `keepalive()`, when given, is called after each port with a record (the
     poller's systemd watchdog). A port that cannot be read or switched, or a record that cannot be used, is logged and tried
     again on the next poll; the other ports are not held up. Returns what was done, as
     [(ref, "on" | "was-on" | "abandoned")]."""
@@ -253,11 +313,13 @@ def _finish_one(ref, rec, open_port, tell, t):
             log.error("%s: the switch answered %r to switching on the port a power cycle (%s) left off; "
                       "tried again next poll", ref, on, rec["by"])
             return None
+        on_at = now()
         clear(ref)
+        finished(ref, rec, on_at, BY_POLLER)
         log.warning("%s: switched on by the switch poller: the power cycle (%s) owed it an on since %s and did "
                     "not finish", ref, rec["by"], _at(rec["due"]))
-        tell(ref, f"snmp: set power on at {clock()}, by the switch poller: the power cycle's own on "
-                  f"did not come")
+        tell(ref, f"snmp: set power on at {clock(on_at)}, by the switch poller: the power cycle's own on "
+                  f"did not come", power=on_power(on_at, BY_POLLER))
         return "on"
 
 
@@ -268,6 +330,23 @@ def _at(epoch):
 def now():
     """The time (time.time()), for the views: their tests replace their `time` with one that only sleeps."""
     return time.time()
+
+
+# A board page message's `power` (views.tell_board_page): what happened to the port's power, as data, so a page need
+# not read the line's words or use its own clock. Times in seconds since the epoch.
+def off_power(at, due=None):
+    """The off the switch confirmed at `at`; `due`, when an on is owed at a time (a timed cycle)."""
+    return {"event": "off", "at": at} if due is None else {"event": "off", "at": at, "due": due}
+
+
+def on_power(at, by):
+    """The on the switch confirmed at `at`, switched on by `by` (BY_RESET, BY_CYCLE, BY_POLLER or BY_HAND)."""
+    return {"event": "on", "at": at, "by": by}
+
+
+def on_failed_power(at):
+    """An on the switch did not confirm, by `at`."""
+    return {"event": "on-failed", "at": at}
 
 
 def clock(epoch=None):
