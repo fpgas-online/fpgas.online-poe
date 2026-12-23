@@ -163,8 +163,10 @@ tool) less than 15 minutes after a cycle that died. That port is switched on aga
 The fleet watchdog's own power cycle writes no record. If it cuts a port that still holds a dead cycle's record, the
 poller may switch that port on before the watchdog does, which only makes the watchdog's off shorter.
 
-After each poll whose owed ons it checked, the poller writes the time in the same store. `owed.poller_alive(max_age)`
-says whether that happened within the last `max_age` seconds: whether a port owed an on now would be switched on.
+After each poll whose owed ons it checked, the poller writes the time and the ports it covered in the same store.
+`owed.poller_alive(max_age, ref=None)` says whether that happened within the last `max_age` seconds, and, given a
+port, whether the poll covered it: whether an on that port is owed now would be switched on. The poller reads the
+switches file once, when it starts, so a port the file gained since then is not covered.
 
 #### Proving the poller on a live gateway
 
@@ -185,16 +187,17 @@ machine there carries the label it was given, is not offered, has no boards and 
 - `owed_on(switch, port)` reads the port's record (`{"due", "by", "id"}`, or nothing) and sends nothing to the
   switch.
 
-`leave_off` and `switch_on` refuse, and send nothing, for the cases below (`owed_on` too, for the first two). The
-bounds of the switch and the port raise what the views raise (`PoeRequestError`, `PoeNotABoardPort`); the rest raise
-`leave_off.Refused`:
-- no switch named, or a switch index where the legacy single switch is configured (it has no index, and no poller);
-- a port that is not an access port;
+`leave_off` and `switch_on` refuse, and send nothing, for the cases below (`owed_on` too, for the first two):
+- no switch named (`leave_off.Refused`), or a switch index where the legacy single switch is configured
+  (`PoeRequestError`: it has no index, and no poller);
+- a port that is not an access port (`PoeNotABoardPort`);
 - a port whose hold has not run out;
 - a port whose lock is taken.
 
-`leave_off` also refuses a port that already owes an on, and a poller that has not finished a poll within
-`poller_max_age` seconds. `leave_off.SwitchFailed` says the switch did not confirm. The record then stays, and the
+The last two raise `leave_off.Refused`.
+
+`leave_off` also refuses (`leave_off.Refused`) a port that already owes an on, and a poller that has not finished a
+poll of that port within `poller_max_age` seconds. `leave_off.SwitchFailed` says the switch did not confirm. The record then stays, and the
 poller reads the port and switches it on or removes the record.
 
 ## The switch poller
