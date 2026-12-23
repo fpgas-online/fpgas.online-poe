@@ -47,8 +47,11 @@ FINISH_AFTER = 15
 # taken the board for one that did not restart, and a port switched on that late would surprise more than help.
 GIVE_UP_AFTER = 15 * 60
 # How long the per-port lock lasts if its holder dies without giving it back. Its holder renews it (Lock.keep) before
-# each switch, so it must outlast one: through the library's default clients (10 s, one retry: up to 20 s a request)
-# a LibraryPort.set is a SET, the library's read to check it and our own read, up to 60 s.
+# each switch. A switch that does not answer fails a LibraryPort.set in about 20 s (the library's default client: 10 s,
+# one retry), well inside it. A switch that answers each request only on its retry can make one set (a read, the SET,
+# a read, then our own read; each read up to three walks) outlast it: the holder then logs that its lock ran out,
+# and the finisher may send a second, harmless on, with a board page line that says the cycle's own on did not come.
+# Neither removes the other's lock. Longer would keep /power refused that long after a holder that died.
 LOCK_SECONDS = 90
 # What a request that finds the port's lock held is told to wait: a cycle or a finisher's on takes a second or two.
 BUSY_RETRY_SECONDS = 5
@@ -166,8 +169,8 @@ def finish(refs, open_port, tell, now=None, keepalive=None):
     switch it on (or remove the record of a port already on), or abandon a record past GIVE_UP_AFTER.
 
     `open_port(ref)` gives the port (state(), set(on)), through clients with short timeouts; `tell(ref, line)` puts a
-    line in the board page's status log; `keepalive()`, when given, is called after each port acted on (the poller's
-    systemd watchdog). A port that cannot be read or switched, or a record that cannot be used, is logged and tried
+    line in the board page's status log; `keepalive()`, when given, is called after each port with a record (the
+    poller's systemd watchdog). A port that cannot be read or switched, or a record that cannot be used, is logged and tried
     again on the next poll; the other ports are not held up. Returns what was done, as
     [(ref, "on" | "was-on" | "abandoned")]."""
     store = _store()
@@ -185,8 +188,8 @@ def finish(refs, open_port, tell, now=None, keepalive=None):
             outcome = None
         if outcome is not None:
             done.append((ref, outcome))
-        if keepalive is not None and outcome is not None:
-            keepalive()
+        if keepalive is not None:
+            keepalive()  # after each port with a record: a switch that does not answer costs seconds a port
     return done
 
 
@@ -196,8 +199,8 @@ def _finish_one(ref, rec, open_port, tell, t):
     with lock(ref) as held:
         if not held:
             return None  # the cycle itself, a /power, or another finisher is switching it: the next poll looks again
-        rec = owed(ref)  # the holder before us may have finished it
-        if rec is None:
+        rec = owed(ref)  # the holder before us may have finished it, or a new cycle written its own
+        if rec is None or t - rec["due"] < FINISH_AFTER:
             return None
         abandon = t - rec["due"] > GIVE_UP_AFTER
         try:
