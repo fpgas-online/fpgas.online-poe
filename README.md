@@ -180,8 +180,12 @@ machine there carries the label it was given, is not offered, has no boards and 
 - `switch_on(switch, port, why)` is the way back by hand. It switches the port on, as `power` does: under its claim,
   which it keeps for the hold after an on, and its lock. It removes the record once the switch confirms. It works
   with no poller and no record. The board page gets `snmp: set power on at HH:MM:SS UTC, by hand (<why>)`.
+  It refuses neither on purpose: it is the way back for exactly the case where the poller did not come. For the same
+  reason `leave_off` gives its claim back: the hold after an on must not keep `switch_on` waiting.
+- `owed_on(switch, port)` reads the port's record (`{"due", "by", "id"}`, or nothing) and sends nothing to the
+  switch.
 
-Both raise `leave_off.Refused`, and send nothing, for:
+`leave_off` and `switch_on` raise `leave_off.Refused`, and send nothing, for (`owed_on` too, for the first two):
 - no switch named (the legacy single switch has no poller);
 - a port that is not an access port;
 - a port whose hold has not run out;
