@@ -156,15 +156,21 @@ later can say when the power came back and who switched it on. `owed.last_cycle(
 - it is written only once the switch confirmed the on: by the Reset's thread, by a cycle in its request, by the poller,
   or by `leave_off.switch_on` for the cycle it finishes. An on the switch did not confirm, a port the poller found on,
   and a cut the switch refused keep nothing;
-- it is removed by the next cycle's owed record, by every `power` request that is carried out (a person decided the
-  port's power since), by a `switch_on` with no owed on, and by running out.
+- it is removed by the next cycle's owed record (before it is written: a cycle whose store cannot remove it is refused,
+  as one whose record cannot be written), by every `power` request that gets past the port's hold and lock, whatever
+  the switch then answers (a person decided the port's power since), by a `switch_on` with no owed on, and by running
+  out;
+- a cycle whose off the switch did not answer but whose on it confirmed is kept with `off_at` `None`: the power may
+  have been cut, and it was switched on.
 
 `owed.owed(ref)` and `owed.last_cycle(ref)` take a `PortRef` (`snmp_switch.switches.requested_port({"port": p,
 "switch": s})`) and raise `PoeConfigError` when the store does not answer. A kept cycle that cannot be written or
 removed is logged: a page then says nothing of the on, which is never untrue.
 
 The fleet watchdog's own power cycles (`fpgas-fleet-watchdog`) are not poe's: they write no owed record and no kept
-cycle, and send no line with `power`. A page shows nothing of them.
+cycle, and send no line with `power`. A page shows nothing of them. Nor do they remove a kept cycle, and neither does
+a cut made outside poe (the switch's own interface): `last_cycle` is the last poe cycle that ended within
+`KEEP_FINISHED`, not the last time the port's power came back.
 
 ### The on a power cycle owes its port
 
