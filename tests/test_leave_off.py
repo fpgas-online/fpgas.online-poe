@@ -59,7 +59,7 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(views, "release_lease", lambda ref, cause: Site.released.append((ref.port, cause)))
     assert switches.open_port(Site.ref).state() == "on"
     Site.sent.clear()
-    owed.stamp_poller()
+    owed.stamp_poller([Site.ref])
     yield Site
     vs.stop()
 
@@ -107,17 +107,17 @@ def test_the_poller_switches_on_the_port_it_left_off(site):
 
 def test_leave_off_refuses_when_no_poller_has_stamped(site):
     caches["poe-rate-limit"].delete(owed.POLLER_KEY)
-    with pytest.raises(Refused, match="switch poller has not finished a poll in the last 10 s"):
+    with pytest.raises(Refused, match="switch poller has not finished a poll of switch 2 port 5 in the last 10 s"):
         leave_off.leave_off(2, 5, "finisher test")
     assert site.sent == [] and owed.owed(site.ref) is None and not claimed(site.ref)
 
 
 def test_leave_off_refuses_when_the_pollers_stamp_is_older_than_asked(site):
-    owed.stamp_poller(owed.now() - 31)
+    owed.stamp_poller([site.ref], owed.now() - 31)
     with pytest.raises(Refused, match="last 30 s"):
         leave_off.leave_off(2, 5, "finisher test", poller_max_age=30)
     assert site.sent == []
-    owed.stamp_poller(owed.now() - 29)
+    owed.stamp_poller([site.ref], owed.now() - 29)
     leave_off.leave_off(2, 5, "finisher test", poller_max_age=30)
     assert site.sent == [(5, False)]
 
@@ -148,7 +148,7 @@ def test_the_off_lasts_from_the_switchs_answer_however_slow(site, monkeypatch):
     clock = [1_000_000.0]
     monkeypatch.setattr(owed, "now", lambda: clock[0])
     monkeypatch.setattr(owed.time, "time", lambda: clock[0])
-    owed.stamp_poller()  # a poll just now, by the same clock
+    owed.stamp_poller([site.ref])  # a poll just now, by the same clock
     real_set = switches.LibraryPort.set
 
     def slow_set(self, on):
@@ -171,7 +171,7 @@ def test_leave_off_refuses_the_legacy_switch(monkeypatch):
     for k in [k for k in __import__("os").environ if k.startswith(("SNMP_SWITCH_", "FPGAS_SWITCH"))]:
         monkeypatch.delenv(k)
     caches["poe-rate-limit"].clear()
-    owed.stamp_poller()
+    owed.stamp_poller([switches.PortRef(None, 9)])
     monkeypatch.setenv("SNMP_SWITCH_HOST", "192.0.2.2")
     with pytest.raises(switches.PoeRequestError, match="'switch' is not accepted"):
         leave_off.leave_off(1, 9, "finisher test")
@@ -262,7 +262,38 @@ def test_the_poller_stamps_each_poll_whose_owed_ons_were_checked(site):
     caches["poe-rate-limit"].delete(owed.POLLER_KEY)
     assert not owed.poller_alive(10)
     switch_poller.finisher([site.ref.spec])()
-    assert owed.poller_alive(10)
+    assert owed.poller_alive(10) and owed.poller_alive(10, site.ref)
+
+
+def test_leave_off_refuses_a_port_the_running_poller_does_not_cover(site):
+    """The poller reads the switches file once, at its start: a port it did not poll has no finisher."""
+    owed.stamp_poller([switches.PortRef(2, 6, site.ref.spec)])
+    assert owed.poller_alive(10) and not owed.poller_alive(10, site.ref)
+    with pytest.raises(Refused, match="has not finished a poll of switch 2 port 5"):
+        leave_off.leave_off(2, 5, "finisher test")
+    assert site.sent == [] and owed.owed(site.ref) is None
+
+
+def test_every_port_leave_off_accepts_is_one_the_poller_finishes(site, monkeypatch):
+    """The ports leave_off accepts (requested_port's access ports) are the ports the poller's finisher goes through
+    (board_ports): the port it left off is switched on by the poller's own finisher, with the poller's own clients."""
+    spec = site.ref.spec
+    accepted = []
+    for port in range(1, 60):
+        try:
+            accepted.append(switches.requested_port({"port": port, "switch": 2}))
+        except (switches.PoeNotABoardPort, switches.PoeRequestError):
+            pass
+    finished, real_finish = [], owed.finish
+    monkeypatch.setattr(owed, "finish", lambda refs, *a, **k: finished.extend(refs) or [])
+    switch_poller.finisher([spec])()
+    assert accepted and sorted(r.port for r in accepted) == sorted(r.port for r in finished)
+    monkeypatch.setattr(owed, "finish", real_finish)  # not undo(): that would undo the fixture's too
+    # and end to end: the poller's own finisher switches on the port leave_off left off, once it is late
+    done = leave_off.leave_off(2, 5, "finisher test")
+    monkeypatch.setattr(owed.time, "time", lambda: done["due"] + owed.FINISH_AFTER)
+    switch_poller.finisher([spec])()
+    assert site.state() == "on" and owed.owed(site.ref) is None
 
 
 def test_a_poll_whose_owed_ons_failed_does_not_stamp(site, monkeypatch):
@@ -276,8 +307,24 @@ def test_a_poll_whose_owed_ons_failed_does_not_stamp(site, monkeypatch):
 
 
 def test_a_stamp_from_the_future_is_not_a_live_poller(site):
-    owed.stamp_poller(owed.now() + 60)
+    owed.stamp_poller([site.ref], owed.now() + 60)
     assert not owed.poller_alive(10)
+
+
+def test_a_stamp_of_the_old_shape_is_not_a_live_poller(site):
+    caches["poe-rate-limit"].set(owed.POLLER_KEY, owed.now())  # a bare time, as no poller of this version writes
+    assert not owed.poller_alive(10)
+
+
+def test_record_reads_under_the_lock_refuse_when_the_store_does_not_answer(site, monkeypatch):
+    def broken(ref):
+        raise ConnectionError("redis gone")
+    monkeypatch.setattr(owed, "owed", broken)
+    with pytest.raises(switches.PoeConfigError, match="not answering"):
+        leave_off.leave_off(2, 5, "finisher test")
+    with pytest.raises(switches.PoeConfigError, match="not answering"):
+        leave_off.switch_on(2, 5, "by hand")
+    assert site.sent == [] and not claimed(site.ref) and not locked(site.ref)
 
 
 def test_a_store_that_does_not_answer_refuses_rather_than_says_dead_or_alive(site, monkeypatch):
