@@ -170,8 +170,8 @@ def status(ref):
 class CycleHeld(Exception):
     """The port was switched a moment ago; `wait` is the seconds until it may be again. Nothing was sent."""
 
-    def __init__(self, ref, wait):
-        super().__init__(f'{ref} was switched a moment ago; try again in {wait} seconds. '
+    def __init__(self, ref, wait, why=None):
+        super().__init__(f'{ref} {why or "was switched a moment ago"}; try again in {wait} seconds. '
                          f'Nothing was sent to the switch')
         self.wait = wait
 
@@ -223,13 +223,13 @@ def _cycle(ref, why=""):
     # cycle runs.
     sent = False
     try:
-        with owed.lock(ref) as taken:
-            if not taken:
-                # the switch poller is switching this port on after an earlier cycle that did not finish
-                raise CycleHeld(ref, owed.LOCK_SECONDS)
+        with owed.lock(ref) as held:
+            if not held:
+                # the switch poller, or a person's /power, is switching this port
+                raise CycleHeld(ref, owed.BUSY_RETRY_SECONDS, "is being switched at this moment")
             owed.record(ref, OFF_SECONDS, why or "reset")
             sent = True
-            off, off_failed, off_taken, on, on_failed = _off_and_on(ref, poe, lines)
+            off, off_failed, off_taken, on, on_failed = _off_and_on(ref, poe, lines, held.keep)
             if not on_failed:
                 owed.clear(ref)  # a port the switch confirmed on owes nothing; one that may be off keeps its record
     except Exception:
@@ -268,11 +268,13 @@ def _cycle(ref, why=""):
     return [off, on]
 
 
-def _off_and_on(ref, poe, lines):
+def _off_and_on(ref, poe, lines, keep):
     """Switch `ref` off, wait OFF_SECONDS when the switch answered, and switch it on (ON_ATTEMPTS tries). Returns
-    (off, off_failed, off_taken, on, on_failed); appends the board page's lines to `lines`."""
+    (off, off_failed, off_taken, on, on_failed); appends the board page's lines to `lines`. `keep()` is called before
+    each switch: it renews the port's lock (snmp_switch.owed)."""
     # Off. If the switch did not take it, the port is most likely still on,
     # but that is not known: either way the "on" below is still sent.
+    keep()
     try:
         off = poe.set(False)
     except Exception:
@@ -290,6 +292,7 @@ def _off_and_on(ref, poe, lines):
     for attempt in range(ON_ATTEMPTS):
         if attempt:
             time.sleep(ON_RETRY_SECONDS)
+        keep()
         try:
             on = poe.set(True)
         except Exception:
@@ -376,20 +379,25 @@ def power(ref, request, body):
         return response
 
     try:
-        with owed.lock(ref) as taken:
-            if not taken:
-                # the switch poller is switching this port on after a power cycle that did not finish
+        with owed.lock(ref) as held:
+            if not held:
+                # the switch poller (an on that a power cycle did not finish) or a power cycle is switching this port
                 release_toggle_claim(ref)
-                log_power(ref, on, request, f'rate-limited {owed.LOCK_SECONDS}s (owed on)')
+                log_power(ref, on, request, f'rate-limited {owed.BUSY_RETRY_SECONDS}s (port locked)')
                 response = JsonResponse(
-                    {'error': f'{ref} is being switched back on after a power cycle that did not finish; try again '
-                              f'in {owed.LOCK_SECONDS} seconds. Nothing was sent to the switch'},
+                    {'error': f'{ref} is being switched at this moment; try again in {owed.BUSY_RETRY_SECONDS} seconds. '
+                              f'Nothing was sent to the switch'},
                     status=429)
-                response['Retry-After'] = str(owed.LOCK_SECONDS)
+                response['Retry-After'] = str(owed.BUSY_RETRY_SECONDS)
                 return response
-            # a person decides the port's power: an on that a cycle still owes it is not to be done any more
-            owed.clear(ref)
+            # A person decides the port's power, so an on that a power cycle still owes it is not done any more. For
+            # an off that goes before the write: an off the switch carried out without answering is not undone. For
+            # an on, only once the switch confirmed it: a failed on keeps the owed on, which the switch poller does.
+            if not on:
+                owed.clear(ref)
             state = poe.set(on)
+            if on and state == "on":
+                owed.clear(ref)
     except Exception as e:
         # nothing is known to have happened: someone may try again at once
         release_toggle_claim(ref)
