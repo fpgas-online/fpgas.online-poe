@@ -53,6 +53,10 @@ OFF_AFTER_ON_SETTING = "SNMP_SWITCH_OFF_AFTER_ON"
 DEFAULT_ON_AFTER_OFF = 10
 DEFAULT_OFF_AFTER_ON = 60
 RETIRED_INTERVAL_SETTING = "SNMP_SWITCH_TOGGLE_INTERVAL"
+# True on a host whose switch poller finishes the on that a power cycle owes (snmp_switch.owed): set by
+# fpgas.online-infra where the poller runs. Only then does a Reset hold the power off for ON_AFTER_OFF (Tim, 17 Oct
+# 2026: "The time delay between power off to power on should be ~10 seconds") with its on done after the answer.
+OWED_ON_FINISHER_SETTING = "SNMP_SWITCH_OWED_ON_FINISHER"
 
 
 def port_policy():
@@ -88,6 +92,22 @@ def hold_after(on):
     return _seconds(ON_AFTER_OFF_SETTING, DEFAULT_ON_AFTER_OFF)
 
 
+def finisher_runs():
+    """Whether this host's switch poller finishes the on a power cycle owes (OWED_ON_FINISHER_SETTING)."""
+    value = getattr(settings, OWED_ON_FINISHER_SETTING, False)
+    if not isinstance(value, bool):
+        raise PoeConfigError(f"PoE control is refused: {OWED_ON_FINISHER_SETTING} must be True or False")
+    return value
+
+
+def longest_hold():
+    """The longest a claim holds a port: a power cycle's off and the hold after it where its off is ON_AFTER_OFF
+    (finisher_runs), otherwise the longer of the two holds."""
+    if finisher_runs():
+        return hold_after(False) + hold_after(True)
+    return max(hold_after(True), hold_after(False))
+
+
 # what a claim holds: the port's power ("toggle", shared by /toggle and /power) or its link (/link), held apart
 KINDS = ("toggle", "link")
 
@@ -98,7 +118,7 @@ def _claim_key(ref, kind="toggle"):
     return f"snmp_switch:{kind}:{'legacy' if ref.switch is None else ref.switch}:{ref.port}"
 
 
-def seconds_until_toggle_allowed(ref, leaves_on, kind="toggle"):
+def seconds_until_toggle_allowed(ref, leaves_on, kind="toggle", before=0):
     """Claim this port for a request that leaves it on (`leaves_on`: a switch
     on, or a power cycle) or off. 0 when the claim was taken (go ahead),
     otherwise the seconds until the port may be switched again. The claim
@@ -108,9 +128,11 @@ def seconds_until_toggle_allowed(ref, leaves_on, kind="toggle"):
     gives it back (release_toggle_claim) when the switch did not carry the
     request out. `kind` says what is held: the port's power ("toggle") or
     its link ("link"); the two are held apart, with the same holds (a link
-    switched off may be switched on again after the short one)."""
-    hold = hold_after(leaves_on)
-    longest = max(hold_after(True), hold_after(False))
+    switched off may be switched on again after the short one). `before` is
+    the seconds until the request leaves the port as it says (a power cycle's
+    off): the hold starts after them."""
+    hold = before + hold_after(leaves_on)
+    longest = longest_hold()
     alias = getattr(settings, RATE_LIMIT_CACHE_SETTING, None)
     if not alias:
         raise PoeConfigError(
