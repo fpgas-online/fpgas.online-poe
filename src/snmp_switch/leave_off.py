@@ -46,10 +46,9 @@ class SwitchFailed(Exception):
 def _ref(switch, port):
     if switch is None:
         raise Refused("no switch named: only a port of a per-port-VLAN switch, named by its index, is switched here")
-    ref = requested_port({"port": port, "switch": switch})  # PoeNotABoardPort for a port that is no access port
-    if ref.spec is None:
-        raise Refused(f"{ref} is not on a per-port-VLAN switch: only those have a switch poller to switch it back on")
-    return ref
+    # PoeNotABoardPort for a port that is no access port; PoeRequestError for a switch index where the legacy single
+    # switch is configured (it has none), so every ref here is a per-port-VLAN switch's
+    return requested_port({"port": port, "switch": switch})
 
 
 def _claim(ref):
@@ -96,15 +95,13 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
     if not owed.poller_alive(poller_max_age):
         raise Refused(f"the switch poller has not finished a poll in the last {poller_max_age} s: nothing would "
                       f"switch {ref} back on")
-    if owed.owed(ref) is not None:
-        raise Refused(f"{ref} already owes an on: a power cycle has not finished")
     poe = open_port(ref)  # the configuration is complete before anything is claimed (PoeConfigError)
     _claim(ref)
     try:
         with owed.lock(ref) as held:
             if not held:
                 raise Refused(f"{ref} is being switched at this moment (its lock is taken)")
-            if owed.owed(ref) is not None:  # a cycle wrote one since the first look
+            if owed.owed(ref) is not None:  # read under the lock: no cycle writes one while it is held
                 raise Refused(f"{ref} already owes an on: a power cycle has not finished")
             rec = owed.record(ref, off_seconds, why)
             held.keep()
