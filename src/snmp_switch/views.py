@@ -260,8 +260,11 @@ def _cycle(ref, why="", later=False):
     off_taken = False
     try:
         if later:
-            off, off_failed, off_taken = _off(ref, poe, lines, held.keep, finisher)
+            off, off_failed, off_taken, off_at = _off(ref, poe, lines, held.keep, finisher, off_seconds)
             if off_taken:
+                # The off lasts off_seconds from the switch's answer, however long that took: the record, the page's
+                # line, the thread and the switch poller all count from it.
+                rec = owed.reschedule(ref, rec, off_at + off_seconds)
                 held.give_back()  # the on is due in off_seconds: the thread takes the lock again then
                 release_lease(ref, "power-cycle")  # the board lost power: it takes its address afresh as it boots
                 for line in lines:
@@ -358,25 +361,26 @@ def _off_and_on(ref, poe, lines, keep, off_seconds=OFF_SECONDS, timed=False):
     """Switch `ref` off, wait `off_seconds` when the switch answered, and switch it on (ON_ATTEMPTS tries). Returns
     (off, off_failed, off_taken, on, on_failed); appends the board page's lines to `lines` (`timed`: with the clock
     time of each switch). `keep()` is called before each switch: it renews the port's lock (snmp_switch.owed)."""
-    off, off_failed, off_taken = _off(ref, poe, lines, keep, timed)
+    off, off_failed, off_taken, _ = _off(ref, poe, lines, keep, timed, off_seconds)
     if not off_failed:
         time.sleep(off_seconds)
     on, on_failed = _on(ref, poe, lines, keep, timed)
     return off, off_failed, off_taken, on, on_failed
 
 
-def _off(ref, poe, lines, keep, timed=False):
-    """Switch `ref` off: (off, off_failed, off_taken). If the switch did not take it, the port is most likely still on,
-    but that is not known: either way the caller still sends the on."""
+def _off(ref, poe, lines, keep, timed=False, off_seconds=OFF_SECONDS):
+    """Switch `ref` off: (off, off_failed, off_taken, at), `at` being when the switch answered. If the switch did not
+    take it, the port is most likely still on, but that is not known: either way the caller still sends the on."""
     keep()
     try:
         off = poe.set(False)
     except Exception:
         log.exception("%s: switching off failed", ref)
-        return None, True, False
-    lines.append(f"snmp: set power {off} at {clock()}; on due at {clock(time.time() + hold_after(False))}"
+        return None, True, False, time.time()
+    at = time.time()
+    lines.append(f"snmp: set power {off} at {clock(at)}; on due at {clock(at + off_seconds)}"
                  if timed and off == "off" else f"snmp: set power {off}")
-    return off, False, off == "off"
+    return off, False, off == "off", at
 
 
 def _on(ref, poe, lines, keep, timed=False):

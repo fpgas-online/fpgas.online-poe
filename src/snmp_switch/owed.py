@@ -95,6 +95,18 @@ def record(ref, off_seconds, by):
     return rec
 
 
+def reschedule(ref, rec, due):
+    """Move `rec` (this cycle's record) to `due`: its off was confirmed later than the record was written. A store
+    that does not answer is logged: the record then stays at its earlier time, and only the switch poller's on (at
+    its time + FINISH_AFTER) comes sooner."""
+    moved = dict(rec, due=due)
+    try:
+        _store().set(record_key(ref), moved, timeout=max(0, due - time.time()) + GIVE_UP_AFTER + KEEP_AFTER_GIVE_UP)
+    except Exception:
+        log.exception("%s: the record of an owed on could not be moved to its time", ref)
+    return moved
+
+
 def clear(ref):
     """Remove `ref`'s record: its on is done, or a person decided the port's power through /power. A store that does
     not answer is logged: the record then stays, and the finisher, which reads the port first, removes it."""
