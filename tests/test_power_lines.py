@@ -206,3 +206,41 @@ def test_a_kept_cycle_that_cannot_be_written_or_removed_is_logged_and_nothing_el
         owed.finished(REF, {"by": "reset", "id": "abc"}, 2.0, owed.BY_RESET)
         owed.forget_finished(REF)
     assert "could not be kept" in caplog.text and "could not be removed" in caplog.text
+
+
+def test_an_off_the_switch_did_not_answer_with_an_on_it_confirmed_is_kept_without_an_off_time(site, monkeypatch):  # noqa: F811
+    real = switches.LegacyPort.set
+
+    def no_answer_to_the_off(self, on):
+        if not on:
+            real(self, on)
+            raise TimeoutError("no answer")  # the cut may have happened
+        return real(self, on)
+    monkeypatch.setattr(switches.LegacyPort, "set", no_answer_to_the_off)
+    assert post("/toggle", {"port": "9"}).status_code == 502  # the board may or may not have restarted
+    kept = owed.last_cycle(REF)
+    assert (kept["off_at"], kept["by"]) == (None, "reset")
+
+
+def test_a_new_cycle_is_refused_when_the_earlier_ones_end_cannot_be_removed(site, monkeypatch):  # noqa: F811
+    keep_one()
+    store = caches["poe-rate-limit"]
+    real = store.delete
+
+    def broken(key, *args, **kwargs):
+        if key == owed.finished_key(REF):
+            raise ConnectionError("redis gone")
+        return real(key, *args, **kwargs)
+    monkeypatch.setattr(store, "delete", broken)
+    with pytest.raises(PoeConfigError, match="not answering"):
+        owed.record(REF, 10, "reset")
+    assert owed.owed(REF) is None  # no owed on beside the earlier cycle's end
+
+
+@pytest.mark.parametrize("alias, words", [(None, "SNMP_SWITCH_RATE_LIMIT_CACHE is not set"),
+                                          ("no-such-cache", "not answering")])
+def test_a_store_that_is_not_configured_is_refused_by_the_readers(site, alias, words):  # noqa: F811
+    with override_settings(SNMP_SWITCH_RATE_LIMIT_CACHE=alias):
+        for read in (owed.owed, owed.last_cycle):
+            with pytest.raises(PoeConfigError, match=words):
+                read(REF)
