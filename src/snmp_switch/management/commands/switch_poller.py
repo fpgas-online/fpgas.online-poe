@@ -240,6 +240,7 @@ def finisher(specs):
     def finish():
         try:
             owed.finish(refs, open_port_briefly, tell_board_page, keepalive=lambda: notify("WATCHDOG=1"))
+            owed.stamp_poller()  # only a poll whose owed ons were checked: owed.poller_alive() reads it
         except Exception:
             log.exception("the owed ons of power cycles could not be checked; tried again next poll")
     return finish
