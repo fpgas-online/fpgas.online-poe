@@ -69,7 +69,7 @@ def die_after_off(monkeypatch):
     """The cycle's process dies once the switch has taken the off (an OOM kill, a gunicorn restart)."""
     real = views._off_and_on
 
-    def off_then_die(ref, poe, lines, keep):
+    def off_then_die(ref, poe, lines, keep, *rest):
         poe.set(False)
         raise Killed()
     monkeypatch.setattr(views, "_off_and_on", off_then_die)
