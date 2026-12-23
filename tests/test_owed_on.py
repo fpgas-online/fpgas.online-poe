@@ -432,3 +432,40 @@ def test_the_watchdog_is_fed_after_each_port_the_finisher_acted_on(site, monkeyp
     done = owed.finish((REF, OTHER), switches.open_port, lambda ref, line: None, now=time.time() + 60,
                        keepalive=lambda: fed.append(1))
     assert done == [(REF, "on")] and fed == [1]
+
+
+def test_renewing_the_lock_makes_it_last_lock_seconds_from_then(site, monkeypatch):
+    store = caches["poe-rate-limit"]
+    t0 = time.time()
+    with owed.lock(REF) as held:
+        monkeypatch.setattr(time, "time", lambda: t0 + owed.LOCK_SECONDS - 10)
+        held.keep()
+        monkeypatch.setattr(time, "time", lambda: t0 + owed.LOCK_SECONDS + 30)
+        assert store.get(owed.lock_key(REF)) == held.token  # without the renewal it would have run out
+
+
+def test_a_record_written_again_under_the_lock_gets_its_own_wait(site, monkeypatch):
+    die_after_off(monkeypatch)
+    with pytest.raises(Killed):
+        post("/toggle", {"port": "9"})
+    old = owed.owed(REF)
+    real_lock = owed.lock
+
+    def lock_after_a_new_cycle(ref):
+        owed.record(ref, owed.FINISH_AFTER, "a new cycle")  # written between the finisher's first read and its lock
+        return real_lock(ref)
+    monkeypatch.setattr(owed, "lock", lock_after_a_new_cycle)
+    site.sent.clear()
+    assert finish(site, now=old["due"] + owed.FINISH_AFTER + 1) == []
+    assert site.sent == [] and owed.owed(REF)["by"] == "a new cycle"
+
+
+def test_the_watchdog_is_fed_after_a_port_the_finisher_could_not_switch(site, monkeypatch):
+    die_after_off(monkeypatch)
+    with pytest.raises(Killed):
+        post("/toggle", {"port": "9"})
+    site.fail_on = TimeoutError("no answer")
+    fed = []
+    assert owed.finish((REF,), switches.open_port, lambda ref, line: None, now=time.time() + 60,
+                       keepalive=lambda: fed.append(1)) == []
+    assert fed == [1]
