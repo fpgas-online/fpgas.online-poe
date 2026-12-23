@@ -164,8 +164,9 @@ later can say when the power came back and who switched it on. `owed.last_cycle(
   have been cut, and it was switched on.
 
 `owed.owed(ref)` and `owed.last_cycle(ref)` take a `PortRef` (`snmp_switch.switches.requested_port({"port": p,
-"switch": s})`) and raise `PoeConfigError` when the store does not answer. A kept cycle that cannot be written or
-removed is logged: a page then says nothing of the on, which is never untrue.
+"switch": s})`) and raise `PoeConfigError` when the store does not answer. A kept cycle that cannot be written after
+a confirmed on, or removed by a `power` request or a `switch_on`, is logged: a page then says nothing of that on, or
+names an on that did happen. A new cycle that cannot remove it is refused (above).
 
 The fleet watchdog's own power cycles (`fpgas-fleet-watchdog`) are not poe's: they write no owed record and no kept
 cycle, and send no line with `power`. A page shows nothing of them. Nor do they remove a kept cycle, and neither does
