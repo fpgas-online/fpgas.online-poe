@@ -15,9 +15,10 @@ What keeps the finisher from doing harm:
 
 - only a cycle writes a record, and every deliberate /power request removes the port's record before it acts, so a
   record that exists is a cycle's own on, still owed, that nobody has overridden through poe;
-- one lock per port (LOCK_SECONDS) is held by the cycle from before its off until its on is done, and by the
-  finisher while it switches; whoever holds it reads the record again, and the one that switches on removes it.
-  So there is one on, and a finisher running during a live cycle does nothing;
+- one lock per port (LOCK_SECONDS, renewed before each switch) is held by the cycle from before its off until its
+  on is done, by a /power while it switches, and by the finisher while it switches; whoever holds it reads the
+  record again, and the one that switches on removes it. So there is one on, and a finisher running during a live
+  cycle does nothing;
 - a person who switches a port off outside poe (the switch's own pages, an SNMP tool) within GIVE_UP_AFTER of a cycle
   that died is the one case the finisher cannot tell apart: such a port is switched on again. That is an accepted
   limit (23 Dec 2026): it needs both a cycle that died and an off at the switch itself within those 15 minutes;
@@ -28,6 +29,7 @@ What keeps the finisher from doing harm:
 
 import logging
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -44,8 +46,12 @@ FINISH_AFTER = 15
 # back after a restart (fpgas.online-site, fleet/services.py RESTART_WITHIN, 15 min). Past it the site has already
 # taken the board for one that did not restart, and a port switched on that late would surprise more than help.
 GIVE_UP_AFTER = 15 * 60
-# How long the per-port lock lasts if its holder dies without giving it back: longer than a cycle's off and on tries.
-LOCK_SECONDS = 30
+# How long the per-port lock lasts if its holder dies without giving it back. Its holder renews it (Lock.keep) before
+# each switch, so it must outlast one: through the library's default clients (10 s, one retry: up to 20 s a request)
+# a LibraryPort.set is a SET, the library's read to check it and our own read, up to 60 s.
+LOCK_SECONDS = 90
+# What a request that finds the port's lock held is told to wait: a cycle or a finisher's on takes a second or two.
+BUSY_RETRY_SECONDS = 5
 # A record is kept this much longer than GIVE_UP_AFTER, so the finisher still sees it to abandon it.
 KEEP_AFTER_GIVE_UP = 3600
 
@@ -99,31 +105,70 @@ def owed(ref):
     return _store().get(record_key(ref))
 
 
+class Lock:
+    """A port's lock, as lock() gives it: true when taken. Only its holder's token gives it back or renews it, so a
+    holder whose lock ran out never removes the next holder's."""
+
+    def __init__(self, store, ref, token):
+        self.store, self.ref, self.token = store, ref, token
+
+    def __bool__(self):
+        return self.token is not None
+
+    def keep(self):
+        """Renew the lock for LOCK_SECONDS before the next switch. A lock that is no longer ours is logged: it ran out
+        while a switch was slower than LOCK_SECONDS, and someone else may be switching the port."""
+        if self.token is None:
+            return
+        try:
+            if self.store.get(lock_key(self.ref)) == self.token:
+                self.store.touch(lock_key(self.ref), LOCK_SECONDS)
+                return
+        except Exception:
+            log.exception("%s: the owed-on lock could not be renewed", self.ref)
+            return
+        log.error("%s: the owed-on lock ran out before its holder was done: someone else may switch the port",
+                  self.ref)
+
+    def give_back(self):
+        if self.token is None:
+            return
+        try:
+            # read and delete are two steps: a lock that runs out between them is the only one removed by mistake
+            if self.store.get(lock_key(self.ref)) == self.token:
+                self.store.delete(lock_key(self.ref))
+        except Exception:
+            log.exception("%s: the owed-on lock could not be given back; it runs out in %d s", self.ref, LOCK_SECONDS)
+
+
 @contextmanager
 def lock(ref):
-    """Hold `ref`'s lock while the block runs; yields whether it was taken. Not taken: someone else is switching."""
+    """Hold `ref`'s lock while the block runs; yields a Lock, false when not taken: someone else is switching."""
     store = _store()
+    token = uuid.uuid4().hex
     try:
-        taken = bool(store.add(lock_key(ref), time.time(), timeout=LOCK_SECONDS))
+        taken = bool(store.add(lock_key(ref), token, timeout=LOCK_SECONDS))
     except Exception as e:
         log.exception("%s: the owed-on lock could not be taken", ref)
         raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
+    held = Lock(store, ref, token if taken else None)
     try:
-        yield taken
+        yield held
     finally:
-        if taken:
-            try:
-                store.delete(lock_key(ref))
-            except Exception:
-                log.exception("%s: the owed-on lock could not be given back; it runs out in %d s", ref, LOCK_SECONDS)
+        held.give_back()
 
 
-def finish(refs, open_port, tell, now=None):
+ABANDONED_LINE = "snmp: the port may still be off: a power cycle's own on never came; press Reset"
+
+
+def finish(refs, open_port, tell, now=None, keepalive=None):
     """The finisher's work for one poll: for each port of `refs` with a record whose cycle should have finished,
     switch it on (or remove the record of a port already on), or abandon a record past GIVE_UP_AFTER.
 
-    `open_port(ref)` gives the port (state(), set(on)); `tell(ref, line)` puts a line in the board page's status log.
-    A port that cannot be read or switched is logged and tried again on the next poll. Returns what was done, as
+    `open_port(ref)` gives the port (state(), set(on)), through clients with short timeouts; `tell(ref, line)` puts a
+    line in the board page's status log; `keepalive()`, when given, is called after each port acted on (the poller's
+    systemd watchdog). A port that cannot be read or switched, or a record that cannot be used, is logged and tried
+    again on the next poll; the other ports are not held up. Returns what was done, as
     [(ref, "on" | "was-on" | "abandoned")]."""
     store = _store()
     refs = list(refs)
@@ -133,48 +178,65 @@ def finish(refs, open_port, tell, now=None):
         rec = found.get(record_key(ref))
         if rec is None:
             continue
-        t = time.time() if now is None else now
-        late = t - rec["due"]
-        if late < FINISH_AFTER:
-            continue
-        with lock(ref) as taken:
-            if not taken:
-                continue  # the cycle itself, or another finisher, is switching it: the next poll looks again
-            rec = owed(ref)  # the holder before us may have finished it
-            if rec is None:
-                continue
-            if t - rec["due"] > GIVE_UP_AFTER:
-                log.error("%s: the on that a power cycle (%s) owed since %s never came, and it is past %d min: "
-                          "the port is left as it is and may be off", ref, rec["by"], _at(rec["due"]),
-                          GIVE_UP_AFTER // 60)
-                clear(ref)
-                tell(ref, "snmp: the port may still be off: a power cycle's own on never came; press Reset")
-                done.append((ref, "abandoned"))
-                continue
-            try:
-                port = open_port(ref)
-                state = port.state()
-                if state == "on":
-                    clear(ref)
-                    log.info("%s: the port a power cycle (%s) owed an on was already on", ref, rec["by"])
-                    done.append((ref, "was-on"))
-                    continue
-                on = port.set(True)
-            except Exception:
-                log.exception("%s: switching on the port a power cycle (%s) left off failed; tried again next poll",
-                              ref, rec["by"])
-                continue
-            if on != "on":
-                log.error("%s: the switch answered %r to switching on the port a power cycle (%s) left off; "
-                          "tried again next poll", ref, on, rec["by"])
-                continue
-            clear(ref)
-            log.warning("%s: switched on by the switch poller: the power cycle (%s) owed it an on since %s and did "
-                        "not finish", ref, rec["by"], _at(rec["due"]))
-            tell(ref, f"snmp: set power on at {_at(time.time())}, by the switch poller: the power cycle's own on "
-                      f"did not come")
-            done.append((ref, "on"))
+        try:
+            outcome = _finish_one(ref, rec, open_port, tell, time.time() if now is None else now)
+        except Exception:
+            log.exception("%s: the owed on of a power cycle could not be finished; tried again next poll", ref)
+            outcome = None
+        if outcome is not None:
+            done.append((ref, outcome))
+        if keepalive is not None and outcome is not None:
+            keepalive()
     return done
+
+
+def _finish_one(ref, rec, open_port, tell, t):
+    if t - rec["due"] < FINISH_AFTER:
+        return None
+    with lock(ref) as held:
+        if not held:
+            return None  # the cycle itself, a /power, or another finisher is switching it: the next poll looks again
+        rec = owed(ref)  # the holder before us may have finished it
+        if rec is None:
+            return None
+        abandon = t - rec["due"] > GIVE_UP_AFTER
+        try:
+            port = open_port(ref)
+            state = port.state()
+        except Exception:
+            if not abandon:
+                log.exception("%s: reading the port a power cycle (%s) left off failed; tried again next poll",
+                              ref, rec["by"])
+                return None
+            log.exception("%s: reading the port failed", ref)
+            state = None
+        if state == "on":
+            clear(ref)
+            log.info("%s: the port a power cycle (%s) owed an on was already on", ref, rec["by"])
+            return "was-on"
+        if abandon:
+            log.error("%s: the on that a power cycle (%s) owed since %s never came, and it is past %d min: "
+                      "the port is left as it is (%s)", ref, rec["by"], _at(rec["due"]), GIVE_UP_AFTER // 60,
+                      "off" if state == "off" else "its state not known")
+            clear(ref)
+            tell(ref, ABANDONED_LINE)
+            return "abandoned"
+        try:
+            on = port.set(True)
+        except Exception:
+            log.exception("%s: switching on the port a power cycle (%s) left off failed; tried again next poll",
+                          ref, rec["by"])
+            return None
+        if on != "on":
+            log.error("%s: the switch answered %r to switching on the port a power cycle (%s) left off; "
+                      "tried again next poll", ref, on, rec["by"])
+            return None
+        clear(ref)
+        log.warning("%s: switched on by the switch poller: the power cycle (%s) owed it an on since %s and did "
+                    "not finish", ref, rec["by"], _at(rec["due"]))
+        tell(ref, f"snmp: set power on at {_at(time.time())}, by the switch poller: the power cycle's own on "
+                  f"did not come")
+        return "on"
 
 
 def _at(epoch):
