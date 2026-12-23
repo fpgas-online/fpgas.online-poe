@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 import time
+import types
 
 import pytest
 from django.core.cache import caches
@@ -204,3 +205,43 @@ def test_the_page_lines_give_utc_whatever_the_gateways_zone(later, monkeypatch):
     finally:
         monkeypatch.delenv("TZ")
         time.tzset()
+
+
+def test_an_off_the_switch_was_slow_to_confirm_still_lasts_the_setting(later, monkeypatch):
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    real = switches.snmp_set_state
+
+    async def slow_off(state, **params):
+        if state == "2":
+            clock[0] += 8  # the switch took 8 s to answer the off
+        return await real(state, **params)
+    monkeypatch.setattr(switches, "snmp_set_state", slow_off)
+    post("/toggle", {"port": "9"})
+    off_at = clock[0]
+    assert owed.owed(REF)["due"] == off_at + 10  # counted from the answer, not from before the off
+    line = later.told[0][1]
+    assert line == f"snmp: set power off at {owed.clock(off_at)}; on due at {owed.clock(off_at + 10)}"
+    later.slept.clear()
+    later.later[0]()
+    assert later.slept[0] == 10
+
+
+def test_a_pending_on_whose_record_was_replaced_by_a_later_cycle_is_not_sent(later):
+    post("/toggle", {"port": "9"})
+    owed.record(REF, 10, "a later cycle")  # its own off pending: the first cycle's on must not cut it short
+    later.sent.clear()
+    later.later[0]()
+    assert later.sent == [] and owed.owed(REF)["by"] == "a later cycle"
+
+
+def test_link_inside_its_hold_says_held(site):  # noqa: F811
+    port = types.SimpleNamespace(set_link=lambda enabled: "enabled" if enabled else "disabled")
+    site_open = switches.open_port
+    try:
+        views.open_port = lambda ref: port
+        assert post("/link", {"port": 9, "enabled": False}).status_code == 200
+        r = post("/link", {"port": 9, "enabled": True})
+    finally:
+        views.open_port = site_open
+    assert r.status_code == 429 and r.json()["reason"] == "held" and "the link of port 9" in r.json()["error"]

@@ -3,6 +3,7 @@ done by the switch poller when the process that ran the cycle died in between. A
 
 import json
 import logging
+import re
 import textwrap
 import time
 import types
@@ -127,7 +128,8 @@ def test_a_cycle_whose_process_died_after_the_off_is_switched_on_by_the_poller(s
         assert finish(site, now=due + owed.FINISH_AFTER) == [(REF, "on")]
     assert site.state["9"] == "on" and owed.owed(REF) is None
     assert "switched on by the switch poller" in caplog.text
-    assert site.told[-1][1].startswith("snmp: set power on at ") and "by the switch poller" in site.told[-1][1]
+    assert re.fullmatch(r"snmp: set power on at \d\d:\d\d:\d\d UTC, by the switch poller: the power cycle's own on "
+                        r"did not come", site.told[-1][1])
     assert finish(site, now=due + 60) == []  # once: the record is gone
 
 
