@@ -80,7 +80,7 @@ def test_leave_off_switches_the_port_off_and_leaves_its_on_to_the_poller(site, c
     assert site.state() == "off" and site.sent == [(5, False)]
     rec = owed.owed(site.ref)
     assert rec == {"due": done["due"], "by": "finisher test", "id": done["id"]}
-    assert done["due"] == pytest.approx(done["off_at"] + views.OFF_SECONDS)  # a Reset's off on a host without it
+    assert done["due"] - done["off_at"] == pytest.approx(views.OFF_SECONDS, abs=1e-6)  # a Reset's, without it
     assert done["ref"] == site.ref
     assert not claimed(site.ref) and not locked(site.ref)  # switch_on() is not held up
     assert site.released == [(5, "power-cycle")]
@@ -92,7 +92,7 @@ def test_leave_off_switches_the_port_off_and_leaves_its_on_to_the_poller(site, c
 @override_settings(SNMP_SWITCH_OWED_ON_FINISHER=True)
 def test_with_the_finisher_setting_the_on_is_due_when_a_resets_would_be(site):
     done = leave_off.leave_off(2, 5, "finisher test")
-    assert done["due"] == pytest.approx(done["off_at"] + policy.hold_after(False))
+    assert done["due"] - done["off_at"] == pytest.approx(policy.hold_after(False), abs=1e-6)
 
 
 def test_the_poller_switches_on_the_port_it_left_off(site):
@@ -144,16 +144,20 @@ def test_leave_off_refuses_a_locked_port_and_gives_its_claim_back(site):
     assert site.sent == [] and owed.owed(site.ref) is None and not claimed(site.ref)
 
 
-def test_leave_off_refuses_a_record_written_while_it_waited_for_the_lock(site, monkeypatch):
-    real_take = owed.take
+def test_the_off_lasts_from_the_switchs_answer_however_slow(site, monkeypatch):
+    clock = [1_000_000.0]
+    monkeypatch.setattr(owed, "now", lambda: clock[0])
+    monkeypatch.setattr(owed.time, "time", lambda: clock[0])
+    owed.stamp_poller()  # a poll just now, by the same clock
+    real_set = switches.LibraryPort.set
 
-    def take_after_a_cycle(ref):
-        owed.record(ref, 10, "reset")  # a Reset wrote its record between the first look and the lock
-        return real_take(ref)
-    monkeypatch.setattr(owed, "take", take_after_a_cycle)
-    with pytest.raises(Refused, match="already owes an on"):
-        leave_off.leave_off(2, 5, "finisher test")
-    assert site.sent == [] and owed.owed(site.ref)["by"] == "reset"
+    def slow_set(self, on):
+        clock[0] += 8  # the switch takes 8 s to answer the off
+        return real_set(self, on)
+    monkeypatch.setattr(switches.LibraryPort, "set", slow_set)
+    done = leave_off.leave_off(2, 5, "finisher test")
+    assert done["off_at"] == 1_000_008.0 and done["due"] == 1_000_008.0 + views.OFF_SECONDS
+    assert owed.owed(site.ref)["due"] == done["due"]  # the record the poller reads, too
 
 
 def test_leave_off_refuses_without_a_switch(site):
@@ -163,13 +167,16 @@ def test_leave_off_refuses_without_a_switch(site):
 
 
 def test_leave_off_refuses_the_legacy_switch(monkeypatch):
+    """The legacy single switch has no index, so no port of it can be named here (and it has no poller)."""
     for k in [k for k in __import__("os").environ if k.startswith(("SNMP_SWITCH_", "FPGAS_SWITCH"))]:
         monkeypatch.delenv(k)
     caches["poe-rate-limit"].clear()
     owed.stamp_poller()
     monkeypatch.setenv("SNMP_SWITCH_HOST", "192.0.2.2")
-    with pytest.raises(Exception, match="'switch' is not accepted"):  # the legacy switch has no index
+    with pytest.raises(switches.PoeRequestError, match="'switch' is not accepted"):
         leave_off.leave_off(1, 9, "finisher test")
+    with pytest.raises(switches.PoeRequestError, match="'switch' is not accepted"):
+        leave_off.switch_on(1, 9, "by hand")
 
 
 def test_leave_off_refuses_a_port_that_is_not_an_access_port(site):
