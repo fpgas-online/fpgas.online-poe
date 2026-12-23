@@ -81,6 +81,7 @@ an open endpoint by default.
 | `SNMP_SWITCH_RATE_LIMIT_CACHE` | Alias in `CACHES` of the store that holds a port after each switch. It must be shared by every process serving the views (redis, memcached, the database), not per-process memory. Required for `/snmp/toggle` and `/snmp/power`. |
 | `SNMP_SWITCH_ON_AFTER_OFF` | Seconds a port is held after it was switched off, before it may be switched (on) again. Optional, default 10. |
 | `SNMP_SWITCH_OFF_AFTER_ON` | Seconds a port is held after it was switched on or power-cycled (a cycle ends on), before it may be switched (off, or cycled) again. Optional, default 60. |
+| `SNMP_SWITCH_OWED_ON_FINISHER` | `True` on a host whose switch poller finishes the on a power cycle owes (see "The on a power cycle owes its port"); fpgas.online-infra sets it where the poller runs. Then a power cycle holds the power off for `SNMP_SWITCH_ON_AFTER_OFF` instead of half a second, its hold lasts that off plus `SNMP_SWITCH_OFF_AFTER_ON`, and `toggle` answers once the off is confirmed and leaves the on to a thread (below). Optional, default `False`; anything but `True` or `False` refuses every request (503). |
 
 The wait depends on what was done last, and there is no other limit (Tim, 17 Oct 2026: "The time delay between power off to power on should be ~10 seconds. The time delay from power on -> power off should be ~60 seconds."). The single interval that came before, `SNMP_SWITCH_TOGGLE_INTERVAL`, is refused by name (503) so that a site still setting it hears about it.
 
@@ -91,11 +92,11 @@ What a request gets:
 | 200 | The port is a board the site offers (and, for `toggle` and `power`, is not held by the last switch of it). |
 | 400 | The body is not JSON, or the port or switch is not a whole number in range, or the switch is not configured. |
 | 403 | The port is not one of the switch's access ports, or is one the switches file gives another job (gateway trunk, downstream trunk, uplink): refused before the policy is asked, so no registration, wrong or forged, can reach it. Or the policy says the port is not a board the site offers. Nothing is sent to the switch. |
-| 429 | `toggle` or `power` of a port still held by its last switch, with a `Retry-After` header (seconds left). Nothing is sent to the switch. |
+| 429 | `toggle`, `power` or `link` of a port still held by its last switch (`"reason": "held"`, `Retry-After` the seconds left), or, for `toggle` and `power`, a port being switched at this moment by a power cycle, a `power` or the switch poller (`"reason": "locked"`, `Retry-After: 5`). Nothing is sent to the switch. |
 | 502 | The switch did not answer, answered with an error or with something that is neither on nor off (the legacy switch), or does not list the port as a PoE port. The error is a fixed text; the switch library's own text, which can name the switch's address, is only logged. For `toggle`: "on" is tried again a few times after "off"; if the port may still be off, or the power cycle did not happen (the switch did not take the "off": "on" is still sent, and nothing was reset) or is not certain (no answer to the "off"), the rate-limit claim is given back so that it can be tried again at once, and the error says so. |
 | 503 | No policy, no rate-limit store (or it is not answering), or no switch configured (or not fully: a switch's community, a legacy `SNMP_SWITCH_*` variable; the error names the variable, never its value). This is worked out before the port is claimed, so a 503 for configuration holds nothing, for `toggle`, `power` and `link` alike. |
 
-Every error is JSON `{"error": "<reason>"}`.
+Every error is JSON `{"error": "<reason>"}`; a 429's also has `"reason"`.
 
 `/snmp/power` takes `{"port": ..., "switch": ..., "on": true|false}` (`on` must be a JSON boolean, else 400) and sets that port on or off, with no cycle. It answers `{"state": "on"|"off", "next_in": <seconds>}`, `next_in` being how long the port is now held (the page counts it down); when the switch reads back the other state (it did not take the request) the port is not held and `next_in` is 0. It is guarded exactly like `toggle` and shares its per-port hold (a `toggle` and a `power` of one port count against each other). Every request that reaches the switch, or is turned away by the limit, logs one INFO line through `snmp_switch.views`: `poe <on|off> switch=S port=P from=<client address> ua=<user agent> result=<state, error ... or rate-limited Ns>`. The client address is nginx's `X-Real-IP` (the peer it saw), else `REMOTE_ADDR`; the user agent is cut to 200 characters with control characters removed.
 
@@ -131,6 +132,17 @@ A `power` request takes the same lock while it switches. Before an off, it remov
 person's off is never undone, even one the switch carried out without answering. After an on, the record is removed
 only once the switch confirmed the on; a failed on keeps it, and the poller switches the port on. When the lock is
 held, `toggle` and `power` answer 429 ("is being switched at this moment"), with `Retry-After: 5`, and send nothing.
+
+Where `SNMP_SWITCH_OWED_ON_FINISHER` is `True`, a `toggle` sends the off, and once the switch confirms it answers
+`{"<port>": ["off", "pending"]}`. It gives the lock back and leaves the on to a thread of the same process, one the
+interpreter waits for, so a gentle restart still switches the port on. At the record's time the thread takes the lock
+again and switches the port on, but only if the record is still this cycle's own: a `power` since (which needs the
+port's hold cleared first) or the switch poller has decided otherwise. The board page gets
+`snmp: set power off at HH:MM:SS; on due at HH:MM:SS` after the off, then `snmp: set power on at HH:MM:SS`, or, if
+the switch does not confirm the on, `snmp: the switch did not confirm switching the power back on at HH:MM:SS; the
+switch poller tries again`. The hold is then given back and the record stays for the poller. An off the switch did
+not take is answered at once, as before (the on is sent in the request, and a 502 says what is known).
+`cycle_port` stays in its call: the same longer off and timed lines, with `["off", "on"]` once it is done.
 
 If the process running the cycle dies between the off and the on, the switch poller (below) switches the port on
 (`snmp_switch/owed.py`), through clients with its own 2-second timeout and no retry:
