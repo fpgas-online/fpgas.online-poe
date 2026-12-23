@@ -122,21 +122,31 @@ fpgas.online-infra's `pxe` role) for the port, through sudo, in the background. 
 ### The on a power cycle owes its port
 
 A `toggle` or `cycle_port` switches the port off and then on. Before the off it writes, in the store of the ports'
-holds (`SNMP_SWITCH_RATE_LIMIT_CACHE`), a record of the on it owes the port, and it holds a per-port lock (30
-seconds at most) until its on is done. Once the switch confirms the on, the record is removed; if the on is not
-confirmed the record stays. A store that cannot take the record refuses the cycle (503) before anything is sent. A
-`power` request takes the same lock and removes the port's record before it acts: a person's choice is never undone.
-When the lock is held, `toggle` and `power` answer 429 with `Retry-After` and send nothing.
+holds (`SNMP_SWITCH_RATE_LIMIT_CACHE`), a record of the on it owes the port. It holds a per-port lock from before the
+off until its on is done: 90 seconds, renewed before each switch, and given back only by its holder. Once the switch
+confirms the on, the record is removed; if the on is not confirmed, the record stays. A store that cannot take the
+record refuses the cycle (503) before anything is sent.
+
+A `power` request takes the same lock while it switches. Before an off, it removes the port's record, so a
+person's off is never undone, even one the switch carried out without answering. After an on, the record is removed
+only once the switch confirmed the on; a failed on keeps it, and the poller switches the port on. When the lock is
+held, `toggle` and `power` answer 429 ("is being switched at this moment"), with `Retry-After: 5`, and send nothing.
 
 If the process running the cycle dies between the off and the on, the switch poller (below) switches the port on
-(`snmp_switch/owed.py`). It acts on a record 15 seconds after the record's time; reads the port first, and only
-removes the record if the port is already on; and gives up 15 minutes after the record's time (the site's own bound
-for a board to come back after a restart), with an error in the journal and the board page line `snmp: the port may
-still be off: a power cycle's own on never came; press Reset`. A port switched on by the poller gets the line
-`snmp: set power on at <time>, by the switch poller: the power cycle's own on did not come`.
+(`snmp_switch/owed.py`), through clients with its own 2-second timeout and no retry:
 
-The finisher can't tell one case apart: a person who switches a port off outside poe (the switch's own pages, an
-SNMP tool) less than 15 minutes after a cycle that died. That port is switched on again. This is an accepted limit.
+- It acts on a record 15 seconds after the record's time.
+- It reads the port first: a port that is already on only loses its record.
+- A port it could not read or switch on is tried again on the next poll; a record it cannot use is logged and holds
+  up no other port.
+- 15 minutes after the record's time (the site's own bound for a board to come back after a restart), a port that is
+  not on is left as it is, with an error in the journal and the board page line `snmp: the port may still be off: a
+  power cycle's own on never came; press Reset`.
+- A port it switches on gets the line `snmp: set power on at <time>, by the switch poller: the power cycle's own on
+  did not come`.
+
+The poller can't tell one case apart: a person who switches a port off outside poe (the switch's own pages, an SNMP
+tool) less than 15 minutes after a cycle that died. That port is switched on again. This is an accepted limit.
 The fleet watchdog's own power cycle writes no record. If it cuts a port that still holds a dead cycle's record, the
 poller may switch that port on before the watchdog does, which only makes the watchdog's off shorter.
 
