@@ -265,6 +265,11 @@ def _at(epoch):
     return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
 
 
+def now():
+    """The time (time.time()), for the views: their tests replace their `time` with one that only sleeps."""
+    return time.time()
+
+
 def clock(epoch=None):
     """A time for a board page's status log, "HH:MM:SS UTC": the page gives every clock in UTC, whatever the gateway's
     own zone."""

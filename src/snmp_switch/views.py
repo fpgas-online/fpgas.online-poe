@@ -326,7 +326,7 @@ def _on_later(ref, poe, rec, why):
     """The on of a Reset that answered ["off", "pending"], at its time. It is done only if the port still owes this
     cycle's on: a /power since, or the switch poller, has decided it otherwise."""
     try:
-        time.sleep(max(0.0, rec["due"] - time.time()))
+        time.sleep(max(0.0, rec["due"] - owed.now()))
         with owed.lock(ref) as held:
             if not held:
                 log.warning("%s: the on of the power cycle (%s) is left to whoever holds the port's lock", ref,
@@ -376,8 +376,8 @@ def _off(ref, poe, lines, keep, timed=False, off_seconds=OFF_SECONDS):
         off = poe.set(False)
     except Exception:
         log.exception("%s: switching off failed", ref)
-        return None, True, False, time.time()
-    at = time.time()
+        return None, True, False, owed.now()
+    at = owed.now()
     lines.append(f"snmp: set power {off} at {clock(at)}; on due at {clock(at + off_seconds)}"
                  if timed and off == "off" else f"snmp: set power {off}")
     return off, False, off == "off", at
