@@ -163,6 +163,43 @@ tool) less than 15 minutes after a cycle that died. That port is switched on aga
 The fleet watchdog's own power cycle writes no record. If it cuts a port that still holds a dead cycle's record, the
 poller may switch that port on before the watchdog does, which only makes the watchdog's off shorter.
 
+After each poll whose owed ons it checked, the poller writes the time and the ports it covered in the same store.
+`owed.poller_alive(max_age, ref=None)` says whether that happened within the last `max_age` seconds, and, given a
+port, whether the poll covered it: whether an on that port is owed now would be switched on. The poller reads the
+switches file once, when it starts, so a port the file gained since then is not covered.
+
+#### Proving the poller on a live gateway
+
+`snmp_switch/leave_off.py` is a test tool for the poller. It does a power cycle's first half alone. It is for a
+port that no visitor can be using. It has no command here: the site's own command checks who is on the port (the
+machine there carries the label it was given, is not offered, has no boards and is not held), then calls it.
+
+- `leave_off(switch, port, why, poller_max_age=10)` takes the port's claim and lock, writes the record and sends the
+  off. It then gives the lock and the claim back and returns `{"ref", "off_at", "due", "id", "by"}`. The on is due
+  at the switch's answer plus what a Reset's off lasts on that host (half a second, or `SNMP_SWITCH_ON_AFTER_OFF`
+  where `SNMP_SWITCH_OWED_ON_FINISHER` is `True`). The poller switches the port on 15 seconds after that. The board
+  page gets `snmp: set power off at HH:MM:SS UTC; on due at HH:MM:SS UTC, from the switch poller (<why>)`.
+- `switch_on(switch, port, why)` is the way back by hand. It switches the port on, as `power` does: under its claim,
+  which it keeps for the hold after an on, and its lock. It removes the record once the switch confirms. It works
+  with no poller and no record. The board page gets `snmp: set power on at HH:MM:SS UTC, by hand (<why>)`.
+  It refuses neither on purpose: it is the way back for exactly the case where the poller did not come. For the same
+  reason `leave_off` gives its claim back: the hold after an on must not keep `switch_on` waiting.
+- `owed_on(switch, port)` reads the port's record (`{"due", "by", "id"}`, or nothing) and sends nothing to the
+  switch.
+
+`leave_off` and `switch_on` refuse, and send nothing, for the cases below (`owed_on` too, for the first two):
+- no switch named (`leave_off.Refused`), or a switch index where the legacy single switch is configured
+  (`PoeRequestError`: it has no index, and no poller);
+- a port that is not an access port (`PoeNotABoardPort`);
+- a port whose hold has not run out;
+- a port whose lock is taken.
+
+The last two raise `leave_off.Refused`.
+
+`leave_off` also refuses (`leave_off.Refused`) a port that already owes an on, and a poller that has not finished a
+poll of that port within `poller_max_age` seconds. `leave_off.SwitchFailed` says the switch did not confirm. The record then stays, and the
+poller reads the port and switches it on or removes the record.
+
 ## The switch poller
 
 `manage.py switch_poller` (the site's Django project; a systemd service on the gateway) watches every board port
