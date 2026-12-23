@@ -127,6 +127,20 @@ def poe_view(fn=None, *, with_request=False):
     return wrapper
 
 
+def _tell(ref, lines):
+    """The board page's lines of a cycle, (line, power) each, in order."""
+    for line, power in lines:
+        if power is None:
+            tell_board_page(ref, line)
+        else:
+            tell_board_page(ref, line, power=power)
+
+
+def _who(why):
+    """(owed.BY_RESET or BY_CYCLE, the words a board page is told) for the cycle of `why`: a Reset has none."""
+    return (owed.BY_CYCLE, f"the site's power cycle ({why})") if why else (owed.BY_RESET, "the Reset")
+
+
 def board_group(ref):
     """The channel group the board page of `ref`'s port listens on: pistat_<the Pi's hostname> (pi-sw2-p46) on the
     per-port-VLAN switches, pistat_pi<port> on the legacy single switch, whose pages are named by port alone."""
@@ -141,14 +155,17 @@ def notify_dcws(ref, gs, state, what="power"):
     tell_board_page(ref, f"snmp: {gs} {what} {state}")
 
 
-def tell_board_page(ref, line):
-    """One line in the status log of the board page for `ref`. A line that cannot be sent (no channel layer, one that
-    fails or does not answer in BOARD_PAGE_SECONDS) is logged and changes nothing else: callers send these once the
-    switch is done."""
+def tell_board_page(ref, line, power=None):
+    """One line in the status log of the board page for `ref`, with `power` (owed.off_power, on_power,
+    on_failed_power): what the line says happened to the port's power, as data, in the message's "power". A line that
+    cannot be sent (no channel layer, one that fails or does not answer in BOARD_PAGE_SECONDS) is logged and changes
+    nothing else: callers send these once the switch is done."""
+    message = {"type": "stat.message", "message": line}
+    if power is not None:
+        message["power"] = power
+
     async def send():
-        await asyncio.wait_for(
-            get_channel_layer().group_send(board_group(ref), {"type": "stat.message", "message": line}),
-            BOARD_PAGE_SECONDS)
+        await asyncio.wait_for(get_channel_layer().group_send(board_group(ref), message), BOARD_PAGE_SECONDS)
 
     try:
         async_to_sync(send)()
@@ -239,7 +256,8 @@ def _cycle(ref, why="", later=False):
         raise CycleHeld(ref, wait)
 
     # Nothing but the switch may come between the off and the on tries: the board page is told at the end.
-    lines = [f"snmp: power cycle: {why}"] if why else []
+    lines = [(f"snmp: power cycle: {why}", None)] if why else []
+    by, words = _who(why)
 
     # The on this cycle owes is recorded before the off, under the port's lock, so that if this process dies in
     # between, the switch poller switches the port on (snmp_switch.owed). The lock keeps the poller out while this
@@ -264,20 +282,26 @@ def _cycle(ref, why="", later=False):
             if off_taken:
                 # The off lasts off_seconds from the switch's answer, however long that took: the record, the page's
                 # line, the thread and the switch poller all count from it.
-                rec = owed.reschedule(ref, rec, off_at + off_seconds)
+                rec = owed.reschedule(ref, rec, off_at + off_seconds, off_at)
                 held.give_back()  # the on is due in off_seconds: the thread takes the lock again then
                 release_lease(ref, "power-cycle")  # the board lost power: it takes its address afresh as it boots
-                for line in lines:
-                    tell_board_page(ref, line)
+                _tell(ref, lines)
                 _later(functools.partial(_on_later, ref, poe, rec, why))
                 return [off, "pending"]
             # the switch did not take the off: the on is sent at once, as without `later`
-            on, on_failed = _on(ref, poe, lines, held.keep, finisher)
+            on, on_failed, on_at = _on(ref, poe, lines, held.keep, finisher, by, words)
         else:
-            off, off_failed, off_taken, on, on_failed = _off_and_on(ref, poe, lines, held.keep, off_seconds,
-                                                                    finisher)
+            moved = []  # the record, once moved to the off the switch confirmed
+
+            def off_done(at):
+                moved.append(owed.reschedule(ref, rec, at + off_seconds, at))
+            off, off_failed, off_taken, on, on_failed, on_at = _off_and_on(
+                ref, poe, lines, held.keep, off_seconds, finisher, by, words, off_done)
+            rec = moved[-1] if moved else rec
         if not on_failed:
             owed.clear(ref)  # a port the switch confirmed on owes nothing; one that may be off keeps its record
+            if off_taken or off_failed:  # a cut that happened, or may have: one the switch refused is no cycle
+                owed.finished(ref, rec, on_at, by)
     finally:
         if not (later and off_taken):
             held.give_back()
@@ -297,8 +321,6 @@ def _cycle(ref, why="", later=False):
                 f'The port may be off: press Reset again, it can be tried again at once' if off_taken else
                 f'switch: the switch confirmed neither switching {ref} off nor switching it back on, so its '
                 f'power state is not known. The port may be off: press Reset again, it can be tried again at once')
-        if not finisher:
-            lines.append(f"snmp: set power {on}")
         if not off_taken:
             release_toggle_claim(ref)
             raise CycleFailed(
@@ -308,8 +330,7 @@ def _cycle(ref, why="", later=False):
                  f'switch: the switch did not switch {ref} off, so nothing was reset') +
                 '; the port is on. Reset can be pressed again at once')
     finally:
-        for line in lines:
-            tell_board_page(ref, line)
+        _tell(ref, lines)
 
     return [off, on]
 
@@ -337,18 +358,17 @@ def _on_later(ref, poe, rec, why):
                 log.info("%s: the on of the power cycle (%s) is no longer owed: not sent", ref, rec["by"])
                 return
             lines = []
-            on, on_failed = _on(ref, poe, lines, held.keep, True)
+            by, words = _who(why)
+            on, on_failed, on_at = _on(ref, poe, lines, held.keep, True, by, words)
             if not on_failed:
                 owed.clear(ref)
+                owed.finished(ref, now_owed, on_at, by)
         if on_failed:
             # someone has to be able to switch the port back on: the next Reset must not be told to wait. The record
             # stays: the switch poller switches the port on once it is FINISH_AFTER late.
             release_toggle_claim(ref)
-            lines.append(f"snmp: the switch did not confirm switching the power back on at {clock()}; the switch "
-                         f"poller tries again")
         log.info("poe cycle %s why=%s result=%s", ref, why or "reset", ["off", on])
-        for line in lines:
-            tell_board_page(ref, line)
+        _tell(ref, lines)
     except Exception:
         log.exception("%s: the on of the power cycle (%s) failed; the switch poller switches the port on", ref,
                       rec["by"])
@@ -357,15 +377,20 @@ def _on_later(ref, poe, rec, why):
 clock = owed.clock  # "HH:MM:SS UTC", as the board page gives every clock
 
 
-def _off_and_on(ref, poe, lines, keep, off_seconds=OFF_SECONDS, timed=False):
+def _off_and_on(ref, poe, lines, keep, off_seconds=OFF_SECONDS, timed=False, by=owed.BY_RESET, words="the Reset",
+                off_done=None):
     """Switch `ref` off, wait `off_seconds` when the switch answered, and switch it on (ON_ATTEMPTS tries). Returns
-    (off, off_failed, off_taken, on, on_failed); appends the board page's lines to `lines` (`timed`: with the clock
-    time of each switch). `keep()` is called before each switch: it renews the port's lock (snmp_switch.owed)."""
-    off, off_failed, off_taken, _ = _off(ref, poe, lines, keep, timed, off_seconds)
+    (off, off_failed, off_taken, on, on_failed, on_at); appends the board page's lines to `lines` (`timed`: with the
+    clock time of each switch; `by` and `words`: who switches it on, as _on). `keep()` is called before each switch: it
+    renews the port's lock (snmp_switch.owed). `off_done(at)`, when given, is called once the switch confirmed the
+    off, before the wait: the record of the owed on is moved to it there."""
+    off, off_failed, off_taken, off_at = _off(ref, poe, lines, keep, timed, off_seconds)
+    if off_taken and off_done is not None:
+        off_done(off_at)
     if not off_failed:
         time.sleep(off_seconds)
-    on, on_failed = _on(ref, poe, lines, keep, timed)
-    return off, off_failed, off_taken, on, on_failed
+    on, on_failed, on_at = _on(ref, poe, lines, keep, timed, by, words)
+    return off, off_failed, off_taken, on, on_failed, on_at
 
 
 def _off(ref, poe, lines, keep, timed=False, off_seconds=OFF_SECONDS):
@@ -378,14 +403,19 @@ def _off(ref, poe, lines, keep, timed=False, off_seconds=OFF_SECONDS):
         log.exception("%s: switching off failed", ref)
         return None, True, False, owed.now()
     at = owed.now()
-    lines.append(f"snmp: set power {off} at {clock(at)}; on due at {clock(at + off_seconds)}"
-                 if timed and off == "off" else f"snmp: set power {off}")
+    if timed and off == "off":
+        lines.append((f"snmp: set power off at {clock(at)}; on due at {clock(at + off_seconds)}",
+                      owed.off_power(at, at + off_seconds)))
+    else:
+        lines.append((f"snmp: set power {off}", owed.off_power(at) if off == "off" else None))
     return off, False, off == "off", at
 
 
-def _on(ref, poe, lines, keep, timed=False):
+def _on(ref, poe, lines, keep, timed=False, by=owed.BY_RESET, words="the Reset"):
     """Switch `ref` on, and not left at one try: a port switched off must not stay off because one answer from the
-    switch went missing. (on, on_failed)."""
+    switch went missing. (on, on_failed, at): `at` is when the switch answered the last try. Appends the board page's
+    line, saying who switched it on (`words`; `by` in its data), or that the switch did not confirm it (`timed`: with
+    the clock time, and that the switch poller tries again)."""
     on, on_failed = None, True
     for attempt in range(ON_ATTEMPTS):
         if attempt:
@@ -403,9 +433,16 @@ def _on(ref, poe, lines, keep, timed=False):
                           ON_ATTEMPTS)
         if not on_failed:
             break
-    if timed and not on_failed:
-        lines.append(f"snmp: set power on at {clock()}")
-    return on, on_failed
+    at = owed.now()
+    if not on_failed:
+        lines.append((f"snmp: set power on at {clock(at)}, by {words}" if timed else f"snmp: set power on, by {words}",
+                      owed.on_power(at, by)))
+    elif timed:
+        lines.append((f"snmp: the switch did not confirm switching the power back on at {clock(at)}; the switch "
+                      f"poller tries again", owed.on_failed_power(at)))
+    else:
+        lines.append(("snmp: the switch did not confirm switching the power back on", owed.on_failed_power(at)))
+    return on, on_failed, at
 
 
 MAX_UA = 200
@@ -482,6 +519,7 @@ def power(ref, request, body):
             # A person decides the port's power, so an on that a power cycle still owes it is not done any more. For
             # an off that goes before the write: an off the switch carried out without answering is not undone. For
             # an on, only once the switch confirmed it: a failed on keeps the owed on, which the switch poller does.
+            owed.forget_finished(ref)  # a person decides the port's power now: an earlier cycle's on is old news
             if not on:
                 owed.clear(ref)
             state = poe.set(on)

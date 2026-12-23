@@ -32,7 +32,7 @@ import logging
 
 from snmp_switch import owed
 from snmp_switch.policy import finisher_runs, hold_after, release_toggle_claim, seconds_until_toggle_allowed
-from snmp_switch.switches import PoeConfigError, open_port, requested_port
+from snmp_switch.switches import open_port, requested_port
 
 log = logging.getLogger(__name__)
 
@@ -64,14 +64,8 @@ def _claim(ref):
 
 
 def _owed(ref):
-    """owed.owed(ref), a store that does not answer being PoeConfigError."""
-    try:
-        return owed.owed(ref)
-    except PoeConfigError:
-        raise
-    except Exception as e:
-        log.exception("%s: the record of an owed on could not be read", ref)
-        raise PoeConfigError("PoE control is refused: the store of the ports' holds is not answering") from e
+    """owed.owed(ref): a store that does not answer is PoeConfigError there."""
+    return owed.owed(ref)
 
 
 def owed_on(switch, port):
@@ -124,14 +118,14 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
             if off != "off":
                 raise SwitchFailed(f"the switch answered {off!r} to the off of {ref}. The record stays: the switch "
                                    f"poller reads the port and removes it")
-            rec = owed.reschedule(ref, rec, off_at + off_seconds)
+            rec = owed.reschedule(ref, rec, off_at + off_seconds, off_at)
     finally:
         release_toggle_claim(ref)  # whatever happened: switch_on() must not be held up
     log.warning("%s: switched off and left off (%s): the switch poller owes it an on since %s", ref, why,
                 owed.clock(rec["due"]))
     release_lease(ref, "power-cycle")
     tell_board_page(ref, f"snmp: set power off at {owed.clock(off_at)}; on due at {owed.clock(rec['due'])}, "
-                         f"from the switch poller ({why})")
+                         f"from the switch poller ({why})", power=owed.off_power(off_at, rec["due"]))
     return {"ref": ref, "off_at": off_at, "due": rec["due"], "id": rec["id"], "by": why}
 
 
@@ -163,9 +157,14 @@ def switch_on(switch, port, why):
             if on != "on":
                 raise SwitchFailed(f"the switch answered {on!r} to the on of {ref}: the port may still be off")
             owed.clear(ref)
+            if rec is not None:
+                owed.finished(ref, rec, at, owed.BY_HAND)  # the cycle it finished
+            else:
+                owed.forget_finished(ref)  # no cycle: as a /power on, it makes an earlier cycle's on old news
     except Exception:
         release_toggle_claim(ref)  # nothing is known to have been done: it can be tried again at once
         raise
     log.warning("%s: switched on by hand (%s)%s", ref, why, ", its owed on removed" if rec else "")
-    tell_board_page(ref, f"snmp: set power on at {owed.clock(at)}, by hand ({why})")
+    tell_board_page(ref, f"snmp: set power on at {owed.clock(at)}, by hand ({why})",
+                    power=owed.on_power(at, owed.BY_HAND))
     return {"ref": ref, "at": at, "owed": rec}
