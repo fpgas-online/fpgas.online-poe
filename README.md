@@ -185,8 +185,10 @@ machine there carries the label it was given, is not offered, has no boards and 
 - `owed_on(switch, port)` reads the port's record (`{"due", "by", "id"}`, or nothing) and sends nothing to the
   switch.
 
-`leave_off` and `switch_on` raise `leave_off.Refused`, and send nothing, for (`owed_on` too, for the first two):
-- no switch named (the legacy single switch has no poller);
+`leave_off` and `switch_on` refuse, and send nothing, for the cases below (`owed_on` too, for the first two). The
+bounds of the switch and the port raise what the views raise (`PoeRequestError`, `PoeNotABoardPort`); the rest raise
+`leave_off.Refused`:
+- no switch named, or a switch index where the legacy single switch is configured (it has no index, and no poller);
 - a port that is not an access port;
 - a port whose hold has not run out;
 - a port whose lock is taken.
