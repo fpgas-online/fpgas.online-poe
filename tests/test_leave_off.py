@@ -62,8 +62,9 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(switches.LibraryPort, "set", recorded_set)
     monkeypatch.setattr(views, "tell_board_page",
                         lambda ref, line, power=None: Site.told.append((ref.port, line)) or Site.powers.append(power))
-    monkeypatch.setattr(release, "release_now",
-                        lambda switch, port, cause: Site.released.append((port, cause)))  # None: confirmed
+    monkeypatch.setattr(release, "release_port_lease",
+                        lambda switch, port, cause: Site.released.append((port, cause))
+                        or release.Release(release.Released.RELEASED))
     assert switches.open_port(Site.ref).state() == "on"
     Site.sent.clear()
     owed.stamp_poller([Site.ref])
@@ -406,9 +407,9 @@ def test_an_on_by_hand_the_switch_did_not_confirm_keeps_nothing(site, monkeypatc
 # --- the lease release: waited for, and a release that did not finish said loudly ----------------------------------
 
 def real_release(monkeypatch, run):
-    """The real release.release_now, its script replaced by `run`; a release started in the background fails the
-    test."""
-    monkeypatch.setattr(release, "release_now", REAL_RELEASE_NOW)
+    """The real release.release_port_lease, its script replaced by `run`; a release started in the background fails
+    the test."""
+    monkeypatch.setattr(release, "release_port_lease", REAL_RELEASE)
 
     def background(*args, **kwargs):
         raise AssertionError("the release was started in the background")
@@ -417,7 +418,7 @@ def real_release(monkeypatch, run):
         run=run, Popen=background, TimeoutExpired=subprocess.TimeoutExpired))
 
 
-REAL_RELEASE_NOW = release.release_now
+REAL_RELEASE = release.release_port_lease
 
 
 def test_leave_off_returns_only_once_the_release_script_has_finished(site, monkeypatch):
@@ -437,6 +438,19 @@ def test_leave_off_returns_only_once_the_release_script_has_finished(site, monke
     assert site.told and site.sent == [(5, False)] and done["due"] > done["off_at"]
 
 
+def test_a_release_whose_record_was_not_published_breaks_leave_offs_promise_loudly(site, monkeypatch):
+    """The site counts a power cut only from the release's record: the lease is gone, the record lost."""
+    said = "released, but not published: v2205: released 2, but 1 lease record(s) not published"
+    real_release(monkeypatch, lambda argv, **kwargs: types.SimpleNamespace(returncode=3, stdout="", stderr=said))
+    with pytest.raises(ReleaseFailed) as e:
+        leave_off.leave_off(2, 5, "finisher test")
+    words = str(e.value)
+    assert "is off and owes an on" in words and "the switch poller switches it on at about" in words
+    assert "its lease is released, but the record of the release was not published" in words
+    assert "so the site will not count this as a power cut" in words and said in words
+    assert owed.owed(site.ref) is not None and not claimed(site.ref) and not locked(site.ref)
+
+
 @pytest.mark.parametrize("run_result, words", [
     (types.SimpleNamespace(returncode=1, stdout="", stderr="failed: v2205: still leased after release"),
      "the release script exited 1: failed: v2205: still leased after release"),
@@ -453,6 +467,7 @@ def test_a_release_that_did_not_finish_is_said_loudly_with_the_port_left_to_the_
     with pytest.raises(ReleaseFailed) as e:
         leave_off.leave_off(2, 5, "finisher test")
     assert words in str(e.value) and "the switch poller switches it on at about" in str(e.value)
+    assert "but its lease release did not finish" in str(e.value)
     assert site.sent == [(5, False)] and site.state() == "off"  # the off happened
     assert owed.owed(site.ref) is not None  # the poller still owes it its on
     assert site.told and "from the switch poller" in site.told[-1][1]  # the board page was told of the off
