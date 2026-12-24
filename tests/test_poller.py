@@ -292,7 +292,7 @@ def test_a_release_whose_record_was_not_published_is_a_release_not_a_failure(cap
             s.poll(rows(SPEC, uptime, {3: 2}))
             uptime += 200
     assert len(s.released) == 5  # every poll after the first down reading: no backoff
-    assert s.poller.totals["failed"] == 0 and s.poller.totals["releases"] == 5
+    assert s.poller.totals["failed"] == 0 and s.poller.totals["releases"] == 5 and s.poller.totals["unpublished"] == 5
     assert "failed" not in caplog.text
 
 

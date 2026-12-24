@@ -287,7 +287,8 @@ of the per-port-VLAN switches (`snmp_switch/poller.py`):
   that still holds a lease granted before it went down has that lease released. Each release is one line in the
   gateway's journal (`fpgas-lease-release`); a failing port is tried again after 1, 2, 4 ... polls. A release
   whose record was not published (the script's exit 3) is a release, not a failure: the leases are gone. It is
-  one warning with the script's words, and no backoff.
+  one warning with the script's words, and no backoff; the poller's periodic `polls:` log line counts these
+  releases apart (`unpublished`).
 - For each check it reads the gateway's `/etc/dnsmasq.d/ports.conf` (each port's addresses and lease time; strictly)
   and dnsmasq's lease file (only each lease's address and expiry) (`snmp_switch/gateway.py`). A lease that runs
   longer than the current lease time was granted under an earlier one, so it counts as granted before the port

@@ -183,7 +183,8 @@ class Poller:
     outages: dict = field(default_factory=dict)
     polls: int = 0
     tables_failing: bool = False
-    totals: dict = field(default_factory=lambda: {"changes": 0, "releases": 0, "failed": 0, "unread": 0})
+    totals: dict = field(default_factory=lambda: {"changes": 0, "releases": 0, "unpublished": 0, "failed": 0,
+                                                  "unread": 0})
 
     def poll_once(self):
         """One poll of every switch, then the reconciliation. Returns the changes seen."""
@@ -354,6 +355,8 @@ class Poller:
             # the leases are gone; a record that was not published is the release script's (and release's) warning,
             # not a failure: a backoff would only hold back the port's next release
             self.totals["releases"] += 1
+            if done.outcome is Released.RELEASED_UNPUBLISHED:
+                self.totals["unpublished"] += 1  # of those releases, the ones whose record was not published
             w.failures, w.retry_at_poll = 0, 0
             return
         self.totals["failed"] += 1
