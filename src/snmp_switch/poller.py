@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 
 from netgear_switch.protocols.snmp.client import SnmpError
 
+from snmp_switch.release import Released
 from snmp_switch.switches import is_access_port
 from switch_setup.plan import hostname, vlan_id
 
@@ -155,7 +156,9 @@ class Poller:
     - ``port_table() -> ({(switch, port): {address, ...}}, lease seconds)``: each board port's own v4 and v6
       addresses and the per-port lease time, read afresh for each reconciliation (ports.conf can change);
     - ``leases() -> [Lease]``: the gateway's current DHCP leases;
-    - ``release(spec, port, cause) -> bool``: release that port's leases; True when the release was confirmed;
+    - ``release(spec, port, cause) -> release.Release``: release that port's leases (release.release_port_lease).
+      Only FAILED counts as a failed release and backs the port's next one off; RELEASED_UNPUBLISHED is a release
+      (the leases are gone; release logs the lost record as a warning);
     - ``publish(record)``: send a port change record to the site;
     - ``keepalive()``: called before each release, which can take seconds (the systemd watchdog).
 
@@ -346,7 +349,10 @@ class Poller:
         if self.polls < w.retry_at_poll:
             return
         self.keepalive()
-        if self.release(spec, port, cause):
+        done = self.release(spec, port, cause)
+        if done.outcome is not Released.FAILED:
+            # the leases are gone; a record that was not published is the release script's (and release's) warning,
+            # not a failure: a backoff would only hold back the port's next release
             self.totals["releases"] += 1
             w.failures, w.retry_at_poll = 0, 0
             return
