@@ -145,13 +145,14 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
     tell_board_page(ref, f"snmp: set power off at {owed.clock(off_at)}; on due at {owed.clock(rec['due'])}, "
                          f"from the switch poller ({why})", power=owed.off_power(off_at, rec["due"]))
     done = release.release_port_lease(ref.switch, ref.port, "power-cycle")  # waited for: the module's docstring
-    on_at = f"the switch poller switches it on at about {owed.clock(rec['due'] + owed.FINISH_AFTER)}"
+    # the release can take up to release.TIMEOUT, longer than the finisher's on: the port may be back on by now
+    cut = (f"{ref} was switched off at {owed.clock(off_at)} and owes an on: the switch poller switches it on at about "
+           f"{owed.clock(rec['due'] + owed.FINISH_AFTER)} unless it is switched on before")
     if done.outcome is release.Released.RELEASED_UNPUBLISHED:
-        raise ReleaseFailed(f"{ref} is off and owes an on ({on_at}), and its lease is released, but the record of the "
-                            f"release was not published, so the site will not count this as a power cut: {done.said}")
+        raise ReleaseFailed(f"{cut}. Its lease is released, but the record of the release was not published, so the "
+                            f"site will not count this as a power cut: {done.said}")
     if done.outcome is release.Released.FAILED:
-        raise ReleaseFailed(f"{ref} is off and owes an on ({on_at}), but its lease release did not finish: "
-                            f"{done.said}")
+        raise ReleaseFailed(f"{cut}. But its lease release did not finish: {done.said}")
     return {"ref": ref, "off_at": off_at, "due": rec["due"], "id": rec["id"], "by": why}
 
 

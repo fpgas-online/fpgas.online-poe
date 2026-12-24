@@ -445,8 +445,9 @@ def test_a_release_whose_record_was_not_published_breaks_leave_offs_promise_loud
     with pytest.raises(ReleaseFailed) as e:
         leave_off.leave_off(2, 5, "finisher test")
     words = str(e.value)
-    assert "is off and owes an on" in words and "the switch poller switches it on at about" in words
-    assert "its lease is released, but the record of the release was not published" in words
+    assert "was switched off at " in words and "owes an on" in words
+    assert "the switch poller switches it on at about" in words and "unless it is switched on before" in words
+    assert "Its lease is released, but the record of the release was not published" in words
     assert "so the site will not count this as a power cut" in words and said in words
     assert owed.owed(site.ref) is not None and not claimed(site.ref) and not locked(site.ref)
 
@@ -467,7 +468,7 @@ def test_a_release_that_did_not_finish_is_said_loudly_with_the_port_left_to_the_
     with pytest.raises(ReleaseFailed) as e:
         leave_off.leave_off(2, 5, "finisher test")
     assert words in str(e.value) and "the switch poller switches it on at about" in str(e.value)
-    assert "but its lease release did not finish" in str(e.value)
+    assert "But its lease release did not finish" in str(e.value) and "was switched off at " in str(e.value)
     assert site.sent == [(5, False)] and site.state() == "off"  # the off happened
     assert owed.owed(site.ref) is not None  # the poller still owes it its on
     assert site.told and "from the switch poller" in site.told[-1][1]  # the board page was told of the off
