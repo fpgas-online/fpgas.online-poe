@@ -38,19 +38,30 @@ def argv(switch, port, cause):
 
 def release_port_lease(switch, port, cause):
     """Release the port's leases and wait for the answer: True when the script confirmed it (or there was nothing
-    to release). The script's own log line says what it did."""
+    to release), and where the site does not release leases. The script's own log line says what it did."""
     if not enabled():
         return True
+    return release_now(switch, port, cause) is None
+
+
+def release_now(switch, port, cause):
+    """Release the port's leases and wait for the script to finish, at most TIMEOUT seconds: None when it confirmed
+    the release (exit 0: released and logged, or nothing to release), otherwise why not, in words (logged too). The
+    script runs only where the site releases leases; elsewhere this says so and runs nothing."""
+    if not enabled():
+        return "this site does not release leases (SNMP_SWITCH_LEASE_RELEASE is not set)"
     try:
         done = subprocess.run(argv(switch, port, cause), capture_output=True, text=True, timeout=TIMEOUT, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        log.error("switch %s port %s: lease release (%s) did not run: %s", switch, port, cause, exc)
-        return False
-    if done.returncode != 0:
-        log.error("switch %s port %s: lease release (%s) exited %d: %s", switch, port, cause, done.returncode,
-                  (done.stderr or done.stdout).strip()[:300])
-        return False
-    return True
+    except subprocess.TimeoutExpired:
+        why = f"the release script did not finish in {TIMEOUT} s"
+    except OSError as exc:
+        why = f"the release script did not run: {exc}"
+    else:
+        if done.returncode == 0:
+            return None
+        why = f"the release script exited {done.returncode}: {(done.stderr or done.stdout).strip()[:300]}"
+    log.error("switch %s port %s: lease release (%s): %s", switch, port, cause, why)
+    return why
 
 
 def start_release(switch, port, cause):
