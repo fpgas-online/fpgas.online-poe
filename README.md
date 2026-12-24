@@ -233,6 +233,13 @@ machine there carries the label it was given, is not offered, has no boards and 
   at the switch's answer plus what a Reset's off lasts on that host (half a second, or `SNMP_SWITCH_ON_AFTER_OFF`
   where `SNMP_SWITCH_OWED_ON_FINISHER` is `True`). The poller switches the port on 15 seconds after that. The board
   page gets `snmp: set power off at HH:MM:SS UTC; on due at HH:MM:SS UTC, from the switch poller (<why>)`.
+  Then it releases the port's leases as a Reset does (cause `power-cycle`), and waits for the release script to
+  finish, at most 75 seconds, before it returns. It runs in a command, whose process ends when it returns: a
+  release left running in the background would end with it (a transient systemd unit stops its whole cgroup), the
+  lease gone but neither logged nor published. `leave_off.ReleaseFailed` says the port is off and owes its on (with
+  when the poller switches it on), but the release did not finish: the script exited non-zero (its words follow),
+  did not finish in time, or did not run. The script's exit 0 means "released, or nothing to release"; a lease
+  record that the broker did not take is logged by the script, not in its exit status.
 - `switch_on(switch, port, why)` is the way back by hand. It switches the port on, as `power` does: under its claim,
   which it keeps for the hold after an on, and its lock. It removes the record once the switch confirms. It works
   with no poller and no record. The board page gets `snmp: set power on at HH:MM:SS UTC, by hand (<why>)`.
@@ -250,8 +257,11 @@ machine there carries the label it was given, is not offered, has no boards and 
 
 The last two raise `leave_off.Refused`.
 
-`leave_off` also refuses (`leave_off.Refused`) a port that already owes an on, and a poller that has not finished a
-poll of that port within `poller_max_age` seconds. `leave_off.SwitchFailed` says the switch did not confirm. The record then stays, and the
+`leave_off` also refuses (`leave_off.Refused`) a port that already owes an on, a poller that has not finished a
+poll of that port within `poller_max_age` seconds, and a host that does not release leases
+(`SNMP_SWITCH_LEASE_RELEASE`): the lease would stay, and no record of its release would be published. Its user needs
+that setting, the gateway's release script and the sudoers rule that lets it run that script (fpgas.online-infra's
+`pxe` role, `/etc/sudoers.d/fpgas-lease-release`, for the site's account). `leave_off.SwitchFailed` says the switch did not confirm. The record then stays, and the
 poller reads the port and switches it on or removes the record.
 
 ## The switch poller
