@@ -118,7 +118,14 @@ legacy single switch. `status` sends nothing; the page shows its own answer.
 On the per-port-VLAN switches, a board that loses power loses its DHCP lease: after a `toggle` (once "on" is
 confirmed) and after a `power` to off, the view starts the gateway's `fpgas-release-port-lease` (installed by
 fpgas.online-infra's `pxe` role) for the port, through sudo, in the background. Off unless the site sets
-`SNMP_SWITCH_LEASE_RELEASE = True` (`snmp_switch/release.py`).
+`SNMP_SWITCH_LEASE_RELEASE = True` (`snmp_switch/release.py`). Its outcome is only logged: a warning when the
+leases were released but a record of the release was not published (the script's exit 3), an error when it failed.
+
+A release comes to one of three outcomes (`release.Released`), from the script's exit status: `RELEASED` (exit 0:
+released, logged and published, or nothing to release), `RELEASED_UNPUBLISHED` (exit 3, fpgas.online-infra PR 450:
+the leases are gone, a record did not reach the broker), and `FAILED` (any other exit, or the script did not run or
+did not finish in 75 seconds). `release.release_port_lease` waits for the script and returns it with the script's
+words (`release.Release`).
 
 ### What a board page can state of a power cycle
 
@@ -237,9 +244,9 @@ machine there carries the label it was given, is not offered, has no boards and 
   finish, at most 75 seconds, before it returns. It runs in a command, whose process ends when it returns: a
   release left running in the background would end with it (a transient systemd unit stops its whole cgroup), the
   lease gone but neither logged nor published. `leave_off.ReleaseFailed` says the port is off and owes its on (with
-  when the poller switches it on), but the release did not finish: the script exited non-zero (its words follow),
-  did not finish in time, or did not run. The script's exit 0 means "released, or nothing to release"; a lease
-  record that the broker did not take is logged by the script, not in its exit status.
+  when the poller switches it on), but the release did not finish (the script exited 1 or 2, its words follow; it
+  did not finish in time; or it did not run), or that the lease is released but the record of the release was not
+  published (the script's exit 3), so the site will not count this as a power cut.
 - `switch_on(switch, port, why)` is the way back by hand. It switches the port on, as `power` does: under its claim,
   which it keeps for the hold after an on, and its lock. It removes the record once the switch confirms. It works
   with no poller and no record. The board page gets `snmp: set power on at HH:MM:SS UTC, by hand (<why>)`.
@@ -278,7 +285,9 @@ of the per-port-VLAN switches (`snmp_switch/poller.py`):
   status line, the switch dashboard's update and the registry's record.
 - A port that goes down has its leases released at once; one that bounced, the leases granted before the last reading before the bounce. On every poll, a port read down twice in a row
   that still holds a lease granted before it went down has that lease released. Each release is one line in the
-  gateway's journal (`fpgas-lease-release`); a failing port is tried again after 1, 2, 4 ... polls.
+  gateway's journal (`fpgas-lease-release`); a failing port is tried again after 1, 2, 4 ... polls. A release
+  whose record was not published (the script's exit 3) is a release, not a failure: the leases are gone. It is
+  one warning with the script's words, and no backoff.
 - For each check it reads the gateway's `/etc/dnsmasq.d/ports.conf` (each port's addresses and lease time; strictly)
   and dnsmasq's lease file (only each lease's address and expiry) (`snmp_switch/gateway.py`). A lease that runs
   longer than the current lease time was granted under an earlier one, so it counts as granted before the port
