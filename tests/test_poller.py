@@ -278,6 +278,8 @@ def test_a_release_that_works_again_resets_the_backoff():
     s.poll(rows(SPEC, 900, {3: 2}))  # tried, works
     s.poll(rows(SPEC, 1100, {3: 2}))  # the scripted lease is still there: tried again at once, no backoff left
     assert len(s.released) == 4
+    # two of them worked, with their records published: none counted as unpublished
+    assert (s.poller.totals["releases"], s.poller.totals["unpublished"], s.poller.totals["failed"]) == (2, 0, 2)
 
 
 def test_a_release_whose_record_was_not_published_is_a_release_not_a_failure(caplog):
