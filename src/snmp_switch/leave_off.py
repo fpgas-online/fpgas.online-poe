@@ -17,20 +17,28 @@ and, with Refused and the reason:
 
 and leave_off() also refuses
 
+- on a host that does not release leases (SNMP_SWITCH_LEASE_RELEASE): the port's lease would stay, and no record of
+  its release would be published;
 - a port that already owes an on (a record of a cycle not yet finished);
 - when the switch poller has not finished the owed ons of a poll within `poller_max_age` seconds, or did not cover
   this port in it (a port its switches file gained after it started): without a live finisher for the port nothing
   would switch it back on, so nothing is cut.
 
-switch_on() does neither of those two, on purpose: it is the way back for exactly the case where the finisher did not
-come, a record still owed and the poller perhaps dead, so refusing either would leave no way back. It removes the
-record. owed_on() reads a port's record and sends nothing to the switch: the site's command shows it before it
-switches a port on.
+switch_on() does none of those three, on purpose: it is the way back for exactly the case where the finisher did not
+come, a record still owed and the poller perhaps dead, so refusing would leave no way back. It removes the record.
+owed_on() reads a port's record and sends nothing to the switch: the site's command shows it before it switches a
+port on.
+
+leave_off() releases the port's leases as a Reset does (cause "power-cycle"), but waits for the release script to
+finish: it runs in a command, whose process ends when it returns, and a release left running in the background then
+ends with it (a transient systemd unit stops its whole cgroup), the lease gone but neither logged nor published. A
+release that did not finish, and one whose record was not published (the site counts a power cut only from that
+record), is ReleaseFailed.
 """
 
 import logging
 
-from snmp_switch import owed
+from snmp_switch import owed, release
 from snmp_switch.policy import finisher_runs, hold_after, release_toggle_claim, seconds_until_toggle_allowed
 from snmp_switch.switches import open_port, requested_port
 
@@ -46,6 +54,11 @@ class Refused(Exception):
 
 class SwitchFailed(Exception):
     """The switch did not confirm what was asked. The message says what is known and what is left to happen."""
+
+
+class ReleaseFailed(Exception):
+    """The port was switched off and its on recorded, but its lease release did not finish, or its record was not
+    published: the message says which and why, and when the switch poller switches the port on."""
 
 
 def _ref(switch, port):
@@ -87,17 +100,23 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
     where policy.finisher_runs(), otherwise views.OFF_SECONDS), and the poller switches the port on
     owed.FINISH_AFTER seconds after that.
 
+    Once the off is answered and the board page told, the port's leases are released (cause "power-cycle") and the
+    release script is waited for, at most release.TIMEOUT seconds.
+
     Returns {"ref", "off_at", "due", "id", "by"}: the times in seconds since the epoch, and the record's id. Raises
     Refused when nothing was sent, SwitchFailed when the switch did not confirm the off (the record then stays: the
-    poller reads the port, and switches it on or removes the record), PoeConfigError, PoeRequestError and
-    PoeNotABoardPort as the views do."""
-    from snmp_switch.views import OFF_SECONDS, release_lease, tell_board_page
+    poller reads the port, and switches it on or removes the record), ReleaseFailed when the port is off but its lease
+    release did not finish or its record was not published, PoeConfigError, PoeRequestError and PoeNotABoardPort as the views do."""
+    from snmp_switch.views import OFF_SECONDS, tell_board_page
 
     ref = _ref(switch, port)
     off_seconds = hold_after(False) if finisher_runs() else OFF_SECONDS
     if not owed.poller_alive(poller_max_age, ref):
         raise Refused(f"the switch poller has not finished a poll of {ref} in the last {poller_max_age} s: nothing "
                       f"would switch it back on")
+    if not release.enabled():
+        raise Refused("this host does not release leases (SNMP_SWITCH_LEASE_RELEASE is not set): the port's lease "
+                      "would stay, and no record of its release would be published")
     poe = open_port(ref)  # the configuration is complete before anything is claimed (PoeConfigError)
     _claim(ref)
     try:
@@ -123,9 +142,17 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
         release_toggle_claim(ref)  # whatever happened: switch_on() must not be held up
     log.warning("%s: switched off and left off (%s): the switch poller owes it an on since %s", ref, why,
                 owed.clock(rec["due"]))
-    release_lease(ref, "power-cycle")
     tell_board_page(ref, f"snmp: set power off at {owed.clock(off_at)}; on due at {owed.clock(rec['due'])}, "
                          f"from the switch poller ({why})", power=owed.off_power(off_at, rec["due"]))
+    done = release.release_port_lease(ref.switch, ref.port, "power-cycle")  # waited for: the module's docstring
+    # the release can take up to release.TIMEOUT, longer than the finisher's on: the port may be back on by now
+    cut = (f"{ref} was switched off at {owed.clock(off_at)} and owes an on: the switch poller switches it on at about "
+           f"{owed.clock(rec['due'] + owed.FINISH_AFTER)} unless it is switched on before")
+    if done.outcome is release.Released.RELEASED_UNPUBLISHED:
+        raise ReleaseFailed(f"{cut}. Its lease is released, but the record of the release was not published, so the "
+                            f"site will not count this as a power cut: {done.said}")
+    if done.outcome is release.Released.FAILED:
+        raise ReleaseFailed(f"{cut}. But its lease release did not finish: {done.said}")
     return {"ref": ref, "off_at": off_at, "due": rec["due"], "id": rec["id"], "by": why}
 
 

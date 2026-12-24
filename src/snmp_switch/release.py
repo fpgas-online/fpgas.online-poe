@@ -7,9 +7,11 @@ and logs each release. Off unless the site sets ``SNMP_SWITCH_LEASE_RELEASE = Tr
 where it installs the script), so a host without the script never calls sudo.
 """
 
+import enum
 import logging
 import subprocess
 import threading
+from dataclasses import dataclass
 
 from django.conf import settings
 
@@ -24,6 +26,9 @@ CAUSES = ("link-down", "power-cycle", "power-off", "down-port")
 # a few seconds of reads: about 61 s (81 s only if every limit, publishing included, were hit at once). The poller's systemd watchdog (WatchdogSec=120, fpgas.online-infra) must stay
 # above this; it is kept alive before each release.
 TIMEOUT = 75
+# The script's exit when it released the leases but a record of the release did not reach the broker
+# (fpgas.online-infra PR 450): 0 released and published (or nothing to release), 1 failed, 2 refused.
+RELEASED_UNPUBLISHED = 3
 
 
 def enabled():
@@ -36,21 +41,54 @@ def argv(switch, port, cause):
     return [SUDO, "-n", SCRIPT, f"v{vlan_id(switch, port)}", "--cause", cause]
 
 
-def release_port_lease(switch, port, cause):
-    """Release the port's leases and wait for the answer: True when the script confirmed it (or there was nothing
-    to release). The script's own log line says what it did."""
-    if not enabled():
-        return True
+def _run(switch, port, cause):
+    """Run the script and wait, at most TIMEOUT seconds: (its exit status, or None when it did not run or did not
+    finish; what it said, or why it did not run)."""
     try:
         done = subprocess.run(argv(switch, port, cause), capture_output=True, text=True, timeout=TIMEOUT, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        log.error("switch %s port %s: lease release (%s) did not run: %s", switch, port, cause, exc)
-        return False
-    if done.returncode != 0:
-        log.error("switch %s port %s: lease release (%s) exited %d: %s", switch, port, cause, done.returncode,
-                  (done.stderr or done.stdout).strip()[:300])
-        return False
-    return True
+    except subprocess.TimeoutExpired:
+        return None, f"the release script did not finish in {TIMEOUT} s"
+    except OSError as exc:
+        return None, f"the release script did not run: {exc}"
+    return done.returncode, (done.stderr or done.stdout).strip()[-300:]  # the end: the script's summary line is last
+
+
+class Released(enum.Enum):
+    """What a release came to."""
+    RELEASED = "released"  # the script confirmed it (exit 0): released, logged and published, or nothing to release
+    RELEASED_UNPUBLISHED = "released, not published"  # exit RELEASED_UNPUBLISHED: the leases are gone, a record lost
+    FAILED = "failed"  # any other exit, or the script did not run or did not finish
+
+
+@dataclass(frozen=True)
+class Release:
+    """A release's outcome (Released) and `said`: the script's words, or why it did not run or finish."""
+    outcome: Released
+    said: str = ""
+
+
+def _outcome(code):
+    if code == 0:
+        return Released.RELEASED
+    return Released.RELEASED_UNPUBLISHED if code == RELEASED_UNPUBLISHED else Released.FAILED
+
+
+def release_port_lease(switch, port, cause):
+    """Release the port's leases and wait for the script, at most TIMEOUT seconds. Returns a Release. Where the site
+    does not release leases nothing runs, and it is RELEASED with words that say so: there is nothing to release
+    (leave_off refuses such a site before it switches anything). RELEASED_UNPUBLISHED is logged as a warning, FAILED
+    as an error; callers decide the rest."""
+    if not enabled():
+        return Release(Released.RELEASED, "this site does not release leases (SNMP_SWITCH_LEASE_RELEASE is not set)")
+    code, said = _run(switch, port, cause)
+    outcome = Released.FAILED if code is None else _outcome(code)
+    if outcome is Released.RELEASED_UNPUBLISHED:
+        log.warning("switch %s port %s: lease release (%s): released, but a record was not published: %s", switch,
+                    port, cause, said)
+    elif outcome is Released.FAILED:
+        said = said if code is None else f"the release script exited {code}: {said}"
+        log.error("switch %s port %s: lease release (%s) failed: %s", switch, port, cause, said)
+    return Release(outcome, said)
 
 
 def start_release(switch, port, cause):
@@ -70,7 +108,11 @@ def start_release(switch, port, cause):
         except subprocess.TimeoutExpired:
             log.error("switch %s port %s: lease release (%s) still running after %d s", switch, port, cause, TIMEOUT)
             return
-        if code != 0:
+        outcome = _outcome(code)
+        if outcome is Released.RELEASED_UNPUBLISHED:
+            log.warning("switch %s port %s: lease release (%s): released, but a record was not published (exit %d)",
+                        switch, port, cause, code)
+        elif outcome is Released.FAILED:
             log.error("switch %s port %s: lease release (%s) exited %d", switch, port, cause, code)
 
     threading.Thread(target=reap, daemon=True).start()

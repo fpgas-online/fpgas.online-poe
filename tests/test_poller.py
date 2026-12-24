@@ -18,6 +18,7 @@ from snmp_switch.poller import (
     parse_read,
     request_oids,
 )
+from snmp_switch.release import Release, Released
 from switch_setup.plan import SwitchSpec
 
 # a small switch: ports 1-6 are access ports, 6 is also the gateway trunk (so not a board port), 8 the uplink
@@ -48,7 +49,7 @@ class Script:
         self.addresses = {(s.index, p): {f"10.21.{s.index}.{p}", f"2404:e80:a137:21{s.index:02d}::{p}"}
                           for s in specs for p in board_ports(s)}
         self.released = []
-        self.release_ok = True
+        self.release_outcome = Released.RELEASED
         self.published = []
         self.kept_alive = 0
         self.tables_read = 0
@@ -76,7 +77,7 @@ class Script:
         # the watchdog was fed before this release
         assert self.kept_alive == len(self.released) + 1
         self.released.append((spec.index, port, cause))
-        return self.release_ok
+        return Release(self.release_outcome, "the script's words")
 
     def poll(self, *answers, seconds=2):
         for spec, answer in zip(self.poller.specs, answers, strict=True):
@@ -254,7 +255,7 @@ def test_an_unreadable_lease_table_skips_the_reconciliation_and_says_so_once(cap
 
 def test_a_failing_release_backs_off():
     s = Script()
-    s.release_ok = False
+    s.release_outcome = Released.FAILED
     s.leases = [Lease("10.21.2.3", 0)]
     uptime = 100
     for _ in range(12):
@@ -267,16 +268,34 @@ def test_a_failing_release_backs_off():
 
 def test_a_release_that_works_again_resets_the_backoff():
     s = Script()
-    s.release_ok = False
+    s.release_outcome = Released.FAILED
     s.leases = [Lease("10.21.2.3", 0)]
     s.poll(rows(SPEC, 100, {3: 2}))
     s.poll(rows(SPEC, 300, {3: 2}))  # tried, fails: the next try is one poll on
     s.poll(rows(SPEC, 500, {3: 2}))  # tried, fails twice in a row: the next try is two polls on
-    s.release_ok = True
+    s.release_outcome = Released.RELEASED
     s.poll(rows(SPEC, 700, {3: 2}))  # skipped
     s.poll(rows(SPEC, 900, {3: 2}))  # tried, works
     s.poll(rows(SPEC, 1100, {3: 2}))  # the scripted lease is still there: tried again at once, no backoff left
     assert len(s.released) == 4
+    # two of them worked, with their records published: none counted as unpublished
+    assert (s.poller.totals["releases"], s.poller.totals["unpublished"], s.poller.totals["failed"]) == (2, 0, 2)
+
+
+def test_a_release_whose_record_was_not_published_is_a_release_not_a_failure(caplog):
+    """The leases are gone; only the record is missing (release logs that as a warning). No failure counted, no
+    backoff: the next down reading of a port still holding a lease tries again at once."""
+    s = Script()
+    s.release_outcome = Released.RELEASED_UNPUBLISHED
+    s.leases = [Lease("10.21.2.3", 0)]
+    uptime = 100
+    with caplog.at_level(logging.WARNING, "snmp_switch.poller"):
+        for _ in range(6):
+            s.poll(rows(SPEC, uptime, {3: 2}))
+            uptime += 200
+    assert len(s.released) == 5  # every poll after the first down reading: no backoff
+    assert s.poller.totals["failed"] == 0 and s.poller.totals["releases"] == 5 and s.poller.totals["unpublished"] == 5
+    assert "failed" not in caplog.text
 
 
 def test_two_switches_are_kept_apart():
