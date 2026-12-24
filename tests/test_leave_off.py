@@ -2,17 +2,22 @@
 finisher on a live gateway, and its way back by hand. Every refusal sends nothing to the switch."""
 
 import logging
+import subprocess
 import textwrap
+import time
+import types
 
 import pytest
 from django.core.cache import caches
 from django.test import override_settings
 from netgear_switch.virtual.server import VirtualSwitch
 
-from snmp_switch import leave_off, owed, policy, switches, views
-from snmp_switch.leave_off import Refused, SwitchFailed
+from snmp_switch import leave_off, owed, policy, release, switches, views
+from snmp_switch.leave_off import Refused, ReleaseFailed, SwitchFailed
 from snmp_switch.management.commands import switch_poller
 from snmp_switch.switches import PoeNotABoardPort, PortRef
+
+REAL_SLEEP = time.sleep
 
 
 @pytest.fixture()
@@ -57,11 +62,13 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(switches.LibraryPort, "set", recorded_set)
     monkeypatch.setattr(views, "tell_board_page",
                         lambda ref, line, power=None: Site.told.append((ref.port, line)) or Site.powers.append(power))
-    monkeypatch.setattr(views, "release_lease", lambda ref, cause: Site.released.append((ref.port, cause)))
+    monkeypatch.setattr(release, "release_now",
+                        lambda switch, port, cause: Site.released.append((port, cause)))  # None: confirmed
     assert switches.open_port(Site.ref).state() == "on"
     Site.sent.clear()
     owed.stamp_poller([Site.ref])
-    yield Site
+    with override_settings(SNMP_SWITCH_LEASE_RELEASE=True):
+        yield Site
     vs.stop()
 
 
@@ -394,3 +401,66 @@ def test_an_on_by_hand_the_switch_did_not_confirm_keeps_nothing(site, monkeypatc
     with pytest.raises(SwitchFailed):
         leave_off.switch_on(2, 5, "by hand")
     assert owed.last_cycle(site.ref) is None and owed.owed(site.ref) is not None
+
+
+# --- the lease release: waited for, and a release that did not finish said loudly ----------------------------------
+
+def real_release(monkeypatch, run):
+    """The real release.release_now, its script replaced by `run`; a release started in the background fails the
+    test."""
+    monkeypatch.setattr(release, "release_now", REAL_RELEASE_NOW)
+
+    def background(*args, **kwargs):
+        raise AssertionError("the release was started in the background")
+    # release's own view of subprocess: the switch library's commands still run
+    monkeypatch.setattr(release, "subprocess", types.SimpleNamespace(
+        run=run, Popen=background, TimeoutExpired=subprocess.TimeoutExpired))
+
+
+REAL_RELEASE_NOW = release.release_now
+
+
+def test_leave_off_returns_only_once_the_release_script_has_finished(site, monkeypatch):
+    """In a command, a release still running when it returns ends with the process (a transient unit's cgroup): the
+    lease gone, but neither logged nor published. So leave_off waits for the script."""
+    events = []
+
+    def run(argv, **kwargs):
+        assert argv[-3:] == ["v2205", "--cause", "power-cycle"] and kwargs["timeout"] == release.TIMEOUT
+        REAL_SLEEP(0.3)
+        events.append("release finished")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+    real_release(monkeypatch, run)
+    done = leave_off.leave_off(2, 5, "finisher test")
+    events.append("returned")
+    assert events == ["release finished", "returned"]
+    assert site.told and site.sent == [(5, False)] and done["due"] > done["off_at"]
+
+
+@pytest.mark.parametrize("run_result, words", [
+    (types.SimpleNamespace(returncode=1, stdout="", stderr="failed: v2205: still leased after release"),
+     "the release script exited 1: failed: v2205: still leased after release"),
+    (subprocess.TimeoutExpired(["sudo"], release.TIMEOUT), f"did not finish in {release.TIMEOUT} s"),
+    (OSError("sudo: not found"), "did not run: sudo: not found"),
+])
+def test_a_release_that_did_not_finish_is_said_loudly_with_the_port_left_to_the_poller(site, monkeypatch,
+                                                                                       run_result, words):
+    def run(argv, **kwargs):
+        if isinstance(run_result, Exception):
+            raise run_result
+        return run_result
+    real_release(monkeypatch, run)
+    with pytest.raises(ReleaseFailed) as e:
+        leave_off.leave_off(2, 5, "finisher test")
+    assert words in str(e.value) and "the switch poller switches it on at about" in str(e.value)
+    assert site.sent == [(5, False)] and site.state() == "off"  # the off happened
+    assert owed.owed(site.ref) is not None  # the poller still owes it its on
+    assert site.told and "from the switch poller" in site.told[-1][1]  # the board page was told of the off
+    assert not claimed(site.ref) and not locked(site.ref)
+
+
+def test_leave_off_refuses_on_a_host_that_does_not_release_leases(site):
+    with override_settings(SNMP_SWITCH_LEASE_RELEASE=False):
+        with pytest.raises(Refused, match="does not release leases"):
+            leave_off.leave_off(2, 5, "finisher test")
+    assert site.sent == [] and owed.owed(site.ref) is None and not claimed(site.ref)

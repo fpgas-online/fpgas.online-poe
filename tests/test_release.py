@@ -65,3 +65,19 @@ def test_start_release_does_not_wait(monkeypatch):
     monkeypatch.setattr(release.subprocess, "Popen", Child)
     release.start_release(2, 3, "power-cycle")
     assert started == [(release.argv(2, 3, "power-cycle"), {"start_new_session": True})]
+
+
+def test_release_now_says_why_where_the_site_does_not_release_leases(monkeypatch):
+    def refuse(*a, **k):
+        raise AssertionError("ran a command")
+    monkeypatch.setattr(release.subprocess, "run", refuse)
+    assert "SNMP_SWITCH_LEASE_RELEASE is not set" in release.release_now(2, 48, "power-cycle")
+
+
+@override_settings(SNMP_SWITCH_LEASE_RELEASE=True)
+def test_release_now_waits_for_the_script_and_gives_none_or_why_not(monkeypatch):
+    answers = [types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+               types.SimpleNamespace(returncode=1, stdout="", stderr="failed: v2248: still leased\n")]
+    monkeypatch.setattr(release.subprocess, "run", lambda argv, **kwargs: answers.pop(0))
+    assert release.release_now(2, 48, "power-cycle") is None
+    assert release.release_now(2, 48, "power-cycle") == "the release script exited 1: failed: v2248: still leased"
