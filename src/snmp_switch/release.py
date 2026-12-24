@@ -50,7 +50,7 @@ def _run(switch, port, cause):
         return None, f"the release script did not finish in {TIMEOUT} s"
     except OSError as exc:
         return None, f"the release script did not run: {exc}"
-    return done.returncode, (done.stderr or done.stdout).strip()[:300]
+    return done.returncode, (done.stderr or done.stdout).strip()[-300:]  # the end: the script's summary line is last
 
 
 class Released(enum.Enum):

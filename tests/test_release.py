@@ -86,6 +86,17 @@ def test_start_release_does_not_wait(monkeypatch):
 
 
 @override_settings(SNMP_SWITCH_LEASE_RELEASE=True)
+def test_the_scripts_summary_line_is_kept_when_its_words_are_long(monkeypatch):
+    """On exit 3 the script prints a warning per lost record first, its summary last: the end is kept."""
+    long = "lease record not published: " + "x" * 400
+    summary = "released, but not published: v1107: released 2, but 2 lease record(s) not published"
+    monkeypatch.setattr(release.subprocess, "run", lambda argv, **kwargs: types.SimpleNamespace(
+        returncode=3, stdout="", stderr=f"{long}\n{long}\n{summary}\n"))
+    done = release.release_port_lease(1, 7, "down-port")
+    assert done.said.endswith(summary) and len(done.said) <= 300
+
+
+@override_settings(SNMP_SWITCH_LEASE_RELEASE=True)
 @pytest.mark.parametrize("code, level, words", [
     (0, None, ""), (3, logging.WARNING, "released, but a record was not published (exit 3)"),
     (1, logging.ERROR, "exited 1"),
