@@ -32,7 +32,8 @@ port on.
 leave_off() releases the port's leases as a Reset does (cause "power-cycle"), but waits for the release script to
 finish: it runs in a command, whose process ends when it returns, and a release left running in the background then
 ends with it (a transient systemd unit stops its whole cgroup), the lease gone but neither logged nor published. A
-release that did not finish is ReleaseFailed.
+release that did not finish, and one whose record was not published (the site counts a power cut only from that
+record), is ReleaseFailed.
 """
 
 import logging
@@ -56,8 +57,8 @@ class SwitchFailed(Exception):
 
 
 class ReleaseFailed(Exception):
-    """The port was switched off and its on recorded, but its lease release did not finish: the message says why,
-    and when the switch poller switches the port on."""
+    """The port was switched off and its on recorded, but its lease release did not finish, or its record was not
+    published: the message says which and why, and when the switch poller switches the port on."""
 
 
 def _ref(switch, port):
@@ -105,7 +106,7 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
     Returns {"ref", "off_at", "due", "id", "by"}: the times in seconds since the epoch, and the record's id. Raises
     Refused when nothing was sent, SwitchFailed when the switch did not confirm the off (the record then stays: the
     poller reads the port, and switches it on or removes the record), ReleaseFailed when the port is off but its lease
-    release did not finish, PoeConfigError, PoeRequestError and PoeNotABoardPort as the views do."""
+    release did not finish or its record was not published, PoeConfigError, PoeRequestError and PoeNotABoardPort as the views do."""
     from snmp_switch.views import OFF_SECONDS, tell_board_page
 
     ref = _ref(switch, port)
@@ -143,11 +144,14 @@ def leave_off(switch, port, why, poller_max_age=POLLER_MAX_AGE):
                 owed.clock(rec["due"]))
     tell_board_page(ref, f"snmp: set power off at {owed.clock(off_at)}; on due at {owed.clock(rec['due'])}, "
                          f"from the switch poller ({why})", power=owed.off_power(off_at, rec["due"]))
-    why_not = release.release_now(ref.switch, ref.port, "power-cycle")  # waited for: see the module's docstring
-    if why_not is not None:
-        raise ReleaseFailed(f"{ref} is off and owes an on: the switch poller switches it on at about "
-                            f"{owed.clock(rec['due'] + owed.FINISH_AFTER)}. But its lease release did not finish: "
-                            f"{why_not}")
+    done = release.release_port_lease(ref.switch, ref.port, "power-cycle")  # waited for: the module's docstring
+    on_at = f"the switch poller switches it on at about {owed.clock(rec['due'] + owed.FINISH_AFTER)}"
+    if done.outcome is release.Released.RELEASED_UNPUBLISHED:
+        raise ReleaseFailed(f"{ref} is off and owes an on ({on_at}), and its lease is released, but the record of the "
+                            f"release was not published, so the site will not count this as a power cut: {done.said}")
+    if done.outcome is release.Released.FAILED:
+        raise ReleaseFailed(f"{ref} is off and owes an on ({on_at}), but its lease release did not finish: "
+                            f"{done.said}")
     return {"ref": ref, "off_at": off_at, "due": rec["due"], "id": rec["id"], "by": why}
 
 
