@@ -27,6 +27,9 @@ With CLI extras:
 pip install "fpgas-online-poe[cli] @ git+https://github.com/fpgas-online/fpgas.online-poe.git"
 ```
 
+The `[cli]` extra is empty today: both command-line tools, `fpgas-switch-setup` and `fpgas-fleet-watchdog`, come with
+the base install (`pyproject.toml`: `[project.scripts]`, and `[project.optional-dependencies]` for the extra).
+
 ## Configuration
 
 The switch connection is configured via environment variables. There are two
@@ -66,7 +69,7 @@ configuration error (503) that names the variable. `python -m snmp_switch.utils 
 runs) prints the reason on stderr and exits 1 when the switch does not answer; `--test` prints the settings with the
 keys hidden.
 
-These are set by the [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra) Ansible `snmp` role via `/etc/environment`.
+These are set by the [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra) Ansible `site` role (its `snmp.yml` tasks) via `/etc/environment`.
 
 ### Which requests the Django views act on
 
@@ -78,7 +81,7 @@ an open endpoint by default.
 | Django setting | Purpose |
 |----------------|---------|
 | `SNMP_SWITCH_PORT_POLICY` | Dotted path of a callable `policy(request, switch, port) -> bool`: whether that port is a board the site offers. `switch` is the switch's index (None on the legacy single switch), `port` an int. Answer it from the data the site's pages are built from, not from a list. Required. |
-| `SNMP_SWITCH_RATE_LIMIT_CACHE` | Alias in `CACHES` of the store that holds a port after each switch. It must be shared by every process serving the views (redis, memcached, the database), not per-process memory. Required for `/snmp/toggle` and `/snmp/power`. |
+| `SNMP_SWITCH_RATE_LIMIT_CACHE` | Alias in `CACHES` of the store that holds a port after each switch. It must be shared by every process serving the views (redis, memcached, the database), not per-process memory. Required for `/snmp/toggle`, `/snmp/power` and `/snmp/link`. |
 | `SNMP_SWITCH_ON_AFTER_OFF` | Seconds a port is held after it was switched off, before it may be switched (on) again. Optional, default 10. |
 | `SNMP_SWITCH_OFF_AFTER_ON` | Seconds a port is held after it was switched on or power-cycled (a cycle ends on), before it may be switched (off, or cycled) again. Optional, default 60. |
 | `SNMP_SWITCH_OWED_ON_FINISHER` | `True` on a host whose switch poller finishes the on a power cycle owes (see "The on a power cycle owes its port"); fpgas.online-infra sets it where the poller runs. Then a power cycle holds the power off for `SNMP_SWITCH_ON_AFTER_OFF` instead of half a second, its hold lasts that off plus `SNMP_SWITCH_OFF_AFTER_ON`, and `toggle` answers once the off is confirmed and leaves the on to a thread (below). Optional, default `False`; anything but `True` or `False` refuses `toggle`, `power`, `link` and `cycle_port` (503; `status` still answers). |
@@ -91,16 +94,17 @@ What a request gets:
 |--------|------|
 | 200 | The port is a board the site offers (and, for `toggle` and `power`, is not held by the last switch of it). |
 | 400 | The body is not JSON, or the port or switch is not a whole number in range, or the switch is not configured. |
-| 403 | The port is not one of the switch's access ports, or is one the switches file gives another job (gateway trunk, downstream trunk, uplink): refused before the policy is asked, so no registration, wrong or forged, can reach it. Or the policy says the port is not a board the site offers. Nothing is sent to the switch. |
+| 403 | The port is not one of the switch's access ports, or is one the switches file gives another job (gateway trunk, downstream trunk, uplink): refused before the policy is asked, so no registration, wrong or forged, can reach it. Or the policy says the port is not a board the site offers. Or the body is not sent as JSON, or the request comes from another site's page. Nothing is sent to the switch. |
 | 429 | `toggle`, `power` or `link` of a port still held by its last switch (`"reason": "held"`, `Retry-After` the seconds left), or, for `toggle` and `power`, a port being switched at this moment by a power cycle, a `power` or the switch poller (`"reason": "locked"`, `Retry-After: 5`). Nothing is sent to the switch. |
 | 502 | The switch did not answer, answered with an error or with something that is neither on nor off (the legacy switch), or does not list the port as a PoE port. The error is a fixed text; the switch library's own text, which can name the switch's address, is only logged. For `toggle`: "on" is tried again a few times after "off"; if the port may still be off, or the power cycle did not happen (the switch did not take the "off": "on" is still sent, and nothing was reset) or is not certain (no answer to the "off"), the rate-limit claim is given back so that it can be tried again at once, and the error says so. |
 | 503 | No policy, no rate-limit store (or it is not answering), or no switch configured (or not fully: a switch's community, a legacy `SNMP_SWITCH_*` variable; the error names the variable, never its value). This is worked out before the port is claimed, so a 503 for configuration holds nothing, for `toggle`, `power` and `link` alike. |
 
-Every error is JSON `{"error": "<reason>"}`; a 429's also has `"reason"`.
+Every error in the table is JSON `{"error": "<reason>"}`; a 429's also has `"reason"`. A request that is not a POST gets
+the framework's own 405 (Django's `require_POST`), outside these JSON answers.
 
-`/snmp/power` takes `{"port": ..., "switch": ..., "on": true|false}` (`on` must be a JSON boolean, else 400) and sets that port on or off, with no cycle. It answers `{"state": "on"|"off", "next_in": <seconds>}`, `next_in` being how long the port is now held (the page counts it down); when the switch reads back the other state (it did not take the request) the port is not held and `next_in` is 0. It is guarded exactly like `toggle` and shares its per-port hold (a `toggle` and a `power` of one port count against each other). Every request that reaches the switch, or is turned away by the limit, logs one INFO line through `snmp_switch.views`: `poe <on|off> switch=S port=P from=<client address> ua=<user agent> result=<state, error ... or rate-limited Ns>`. The client address is nginx's `X-Real-IP` (the peer it saw), else `REMOTE_ADDR`; the user agent is cut to 200 characters with control characters removed.
+`/snmp/power` takes `{"port": ..., "switch": ..., "on": true|false}` (`on` must be a JSON boolean, else 400) and sets that port on or off, with no cycle. It answers `{"state": "on"|"off", "next_in": <seconds>, "at": <time>}`, `next_in` being how long the port is now held (the page counts it down) and `at` the time the switch had been written and read back (ISO 8601, with the offset); when the switch reads back the other state (it did not take the request) the port is not held and `next_in` is 0. It is guarded exactly like `toggle` and shares its per-port hold (a `toggle` and a `power` of one port count against each other). Every request that reaches the switch, or is turned away by the limit, logs one INFO line through `snmp_switch.views`: `poe <on|off> switch=S port=P from=<client address> ua=<user agent> result=<state, error ... or rate-limited Ns>`. The client address is nginx's `X-Real-IP` (the peer it saw), else `REMOTE_ADDR`; the user agent is cut to 200 characters with control characters removed.
 
-`/snmp/link` takes `{"port": ..., "switch": ..., "enabled": true|false}` and enables or disables that port at the switch (IF-MIB `ifAdminStatus`): the switch dashboard's link badge (Tim, 17 Oct 2026: "Clicking the badge should turn the link on / off"). It answers `{"link": "enabled"|"disabled", "next_in": <seconds>}`, the state read back from the switch. It has the same guards as `power` (an access port only: never a trunk or uplink, refused before the policy is asked; the site's policy; same-origin JSON) and the same holds, kept apart from the power's (a port's link and its PoE do not wait on each other). A write the switch does not read back is a 502 and holds nothing. The legacy single switch has no link control (503). Each request logs one INFO line `link <enable|disable> switch=S port=P from=... ua=... result=...`, and the board's page is told `snmp: set link <state>`. The dashboard's reading carries each port's `admin_enabled`.
+`/snmp/link` takes `{"port": ..., "switch": ..., "enabled": true|false}` and enables or disables that port at the switch (IF-MIB `ifAdminStatus`): the switch dashboard's link badge (Tim, 17 Oct 2026: "Clicking the badge should turn the link on / off"). It answers `{"link": "enabled"|"disabled", "next_in": <seconds>, "at": <time>}`, the state read back from the switch, `at` as for `power`. It has the same guards as `power` (an access port only: never a trunk or uplink, refused before the policy is asked; the site's policy; same-origin JSON) and the same holds, kept apart from the power's (a port's link and its PoE do not wait on each other). A write the switch does not read back is a 502 and holds nothing. The legacy single switch has no link control (503). Each request logs one INFO line `link <enable|disable> switch=S port=P from=... ua=... result=...`, and the board's page is told `snmp: set link <state>`. The dashboard's reading carries each port's `admin_enabled`.
 
 The site's own code power cycles a port with `snmp_switch.views.cycle_port(switch, port, why)`, which has no request and so does not ask the site's policy. It has the bound, the hold and the failures of `toggle`, as exceptions; `why` is logged and shown in the board page's status log.
 
@@ -108,15 +112,17 @@ The access-port bound needs the switches file, so it exists on the per-port-VLAN
 
 ### What the board page is told, and the port's lease
 
-`toggle` and `power` send one line, `snmp: set power <state>` (`link`: `snmp: set link <state>`; a `toggle` with a
-reason first sends `snmp: power cycle: <why>`), to the status log of the board's page, once the switch is done, so
+`power` sends one line, `snmp: set power <state>`, and `toggle` two, one for the "off" and one for the "on"
+(`snmp: set power on, by the Reset`); `link` sends `snmp: set link <state>`, and a `toggle` with a reason first sends
+`snmp: power cycle: <why>`. They go to the status log of the board's page, once the switch is done, so
 that nothing but the switch comes between the "off" and the "on". A line that cannot be sent (no channel layer, one
 that fails or does not answer in 2 seconds) is logged and changes nothing else. Channel
 group `pistat_<the Pi's hostname>` (`pistat_pi-sw2-p46`) on the per-port-VLAN switches, `pistat_pi<port>` on the
 legacy single switch. `status` sends nothing; the page shows its own answer.
 
-On the per-port-VLAN switches, a board that loses power loses its DHCP lease: after a `toggle` (once "on" is
-confirmed) and after a `power` to off, the view starts the gateway's `fpgas-release-port-lease` (installed by
+On the per-port-VLAN switches, a board that loses power loses its DHCP lease: after a `toggle` whose "off" the switch
+confirmed (whatever its "on" answered; when the switch poller is to send the "on", right after the "off") and after a
+`power` to off, the view starts the gateway's `fpgas-release-port-lease` (installed by
 fpgas.online-infra's `pxe` role) for the port, through sudo, in the background. Off unless the site sets
 `SNMP_SWITCH_LEASE_RELEASE = True` (`snmp_switch/release.py`). Its outcome is only logged: a warning when the
 leases were released but a record of the release was not published (the script's exit 3), an error when it failed.
@@ -252,7 +258,7 @@ machine there carries the label it was given, is not offered, has no boards and 
   with no poller and no record. The board page gets `snmp: set power on at HH:MM:SS UTC, by hand (<why>)`.
   It refuses neither on purpose: it is the way back for exactly the case where the poller did not come. For the same
   reason `leave_off` gives its claim back: the hold after an on must not keep `switch_on` waiting.
-- `owed_on(switch, port)` reads the port's record (`{"due", "by", "id"}`, or nothing) and sends nothing to the
+- `owed_on(switch, port)` reads the port's record (`{"due", "by", "id", "off_at"}`, or nothing) and sends nothing to the
   switch.
 
 `leave_off` and `switch_on` refuse, and send nothing, for the cases below (`owed_on` too, for the first two):
@@ -326,9 +332,18 @@ of the per-port-VLAN switches (`snmp_switch/poller.py`):
 
 ```
 src/snmp_switch/    Python library and Django app (views, urls, utils)
+src/switch_setup/   fpgas-switch-setup: converges a switch's VLAN config
+src/fleet_watchdog/ fpgas-fleet-watchdog: restarts boards that do not work
 scripts/            Shell scripts for PoE control (poe.sh, allpoe.sh)
+                    allpoeoff.sh: switches the power of every port off
+                    vlan_capacity_probe.py: probes how many VLANs a switch accepts
 nginx/              nginx location config for the web UI
+tests/              the tests (pytest)
+.github/workflows/  CI: build and release the package; tests, ruff and shellcheck
 pyproject.toml      Package configuration (hatchling build)
+uv.lock             locked dependencies
+ruff.toml           ruff settings
+CLAUDE.md           notes for coding agents
 ```
 
 ## fpgas-switch-setup
@@ -372,7 +387,7 @@ Nothing is saved to the switch's startup configuration (#27).
 | Code | Meaning |
 |------|---------|
 | `0` | In sync (check mode, nothing pending) or applied cleanly |
-| `2` | Drift found in check mode (nothing was written) -- pairs with Ansible's `changed_when: rc == 2` |
+| `2` | Drift found in check mode (nothing was written): returned only without `--apply`. fpgas.online-infra's `switch_vlans` role runs the tool with `--apply` and counts a change by output on stdout, not by this code |
 | `1` | Error: bad config, missing community, switch not answering, or giving no live VLAN table, when nothing was written, or a write it did not carry out. Actions printed before it are done |
 | `3` | The switch is not as planned: a trunk or uplink port changed, it could not be read after a write or at the end, or it still differs at the end. stderr says which |
 
@@ -418,7 +433,8 @@ is seen up at two sweeps in a row after `boot_grace` (a link that flaps, up at s
 back); never a second cycle within `boot_grace`, and no cycle in the first `boot_grace` after a
 start (the time of a cycle is not kept across a restart); at most `max_cycles_per_sweep` cycles in one sweep; nothing while
 the boards' root is updated, nor for `root_update_hold` after; no cycle in the first sweep after a start. Its own
-breaker counts more than `breaker_fraction` of the powered ports without a link at once, on all switches or on any
+breaker trips when more than `breaker_fraction` of the powered ports are, at once, ports it would cut (no link, the
+link seen up within `link_seen_window`, no answer to a ping, outside `boot_grace`), on all switches or on any
 one (and at least `breaker_min_failures`), as a fault of the switch, not of the boards. A ping that cannot be sent at all (a missing
 program, no permission) leaves the port unjudged, with a warning every sweep. Right before the cut it looks once
 more: the ping first, then the port, so an "off" by a person made meanwhile is obeyed. This mode clears no PoE fault.
@@ -479,7 +495,7 @@ before this service is switched on.
 ### Running it
 
 Deployed by the [fpgas.online-infra](https://github.com/fpgas-online/fpgas.online-infra)
-`fleet-watchdog` role as a systemd service on the gateway. Configuration is
+`fleet_watchdog` role as the systemd service `fleet-watchdog` on the gateway. Configuration is
 `/etc/fpgas/watchdog.yml`, where a key it does not know stops the service (the settings and their defaults are in
 `src/fleet_watchdog/config.py`); SNMP write communities come from the environment as
 `FPGAS_SWITCH_COMMUNITY_<index>`, the same variables the PoE web views use.
@@ -492,8 +508,10 @@ fpgas-fleet-watchdog --config /etc/fpgas/watchdog.yml --once --dry-run --verbose
 fpgas-fleet-watchdog --config /etc/fpgas/watchdog.yml
 ```
 
-The dry run writes nothing, and needs no `state_dir` yet. Before the service has ever run, it names the boards that do
-not answer among the ports where the login has never worked. It proposes no restart: that takes several sweeps. Only a
+The dry run writes nothing, and needs no `state_dir` yet. Before the service has ever run, in `mode: link` (the default)
+it names each port that draws power with no link as left to a person, and pings none: it has never seen their links up.
+In `mode: ssh` it names the boards that do not answer among the ports where the login has never worked. It proposes no
+restart: that takes several sweeps. Only a
 dry run can go beside the running service; any other second copy stops at once.
 
 A port counts as occupied when it is delivering PoE, whatever the MAC table
@@ -502,7 +520,8 @@ and that is exactly the board worth rescuing.
 
 Safety behaviour worth knowing before running it:
 
-- The first sweep after any start restarts no board.
+- The first sweep after any start restarts no board. In `mode: ssh` it may clear a PoE fault in that sweep: the clear
+  comes before that check, and a port with a fault powers no board.
 - If at least `breaker_min_failures` of our boards do not answer, refuse our login or are held on an old root, and they
   are more than `breaker_fraction` of them, it restarts nothing, logs an error, and the sweep counts as failed.
   Most of the fleet failing at once usually means the watchdog is broken, not
@@ -519,8 +538,8 @@ Safety behaviour worth knowing before running it:
   restarted is not restarted again in that time.
 - When the login works on no port at all, the sweep counts as failed; after `unhealthy_exit_after` of them in a row the
   service exits, so that systemd shows it.
-- It leaves a port off that a person switched off, up to the moment it cuts the power and from the moment the switch
-  confirms its "on". Two cases remain. An "off" by a person during the 30 seconds in between is undone. And if the
+- It leaves a port off that a person switched off, up to the moment it cuts the power and from the moment it has set
+  the port on. Two cases remain. An "off" by a person during the 30 seconds in between is undone. And if the
   service was killed, or the switch stopped answering, in the moment between what it did and what it had written down
   (just before its "off", or just after its "on"), one later "off" by a person may be undone once.
 - Asked to stop, it finishes the power cycle it is in, up to the "on", and starts no other.
