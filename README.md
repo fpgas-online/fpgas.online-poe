@@ -94,7 +94,7 @@ What a request gets:
 |--------|------|
 | 200 | The port is a board the site offers (and, for `toggle` and `power`, is not held by the last switch of it). |
 | 400 | The body is not JSON, or the port or switch is not a whole number in range, or the switch is not configured. |
-| 403 | The port is not one of the switch's access ports, or is one the switches file gives another job (gateway trunk, downstream trunk, uplink): refused before the policy is asked, so no registration, wrong or forged, can reach it. Or the policy says the port is not a board the site offers. Or the body is not sent as JSON, or the request comes from another site's page. Nothing is sent to the switch. |
+| 403 | The port is not one of the switch's access ports, or is one the switches file gives another job (gateway trunk, downstream trunk, uplink): refused before the policy is asked, so no registration, wrong or forged, can reach it. Or the policy says the port is not a board the site offers. Or the request's Content-Type is not `application/json`, or the request comes from another site's page. Nothing is sent to the switch. |
 | 429 | `toggle`, `power` or `link` of a port still held by its last switch (`"reason": "held"`, `Retry-After` the seconds left), or, for `toggle` and `power`, a port being switched at this moment by a power cycle, a `power` or the switch poller (`"reason": "locked"`, `Retry-After: 5`). Nothing is sent to the switch. |
 | 502 | The switch did not answer, answered with an error or with something that is neither on nor off (the legacy switch), or does not list the port as a PoE port. The error is a fixed text; the switch library's own text, which can name the switch's address, is only logged. For `toggle`: "on" is tried again a few times after "off"; if the port may still be off, or the power cycle did not happen (the switch did not take the "off": "on" is still sent, and nothing was reset) or is not certain (no answer to the "off"), the rate-limit claim is given back so that it can be tried again at once, and the error says so. |
 | 503 | No policy, no rate-limit store (or it is not answering), or no switch configured (or not fully: a switch's community, a legacy `SNMP_SWITCH_*` variable; the error names the variable, never its value). This is worked out before the port is claimed, so a 503 for configuration holds nothing, for `toggle`, `power` and `link` alike. |
@@ -336,7 +336,7 @@ src/switch_setup/   fpgas-switch-setup: converges a switch's VLAN config
 src/fleet_watchdog/ fpgas-fleet-watchdog: restarts boards that do not work
 scripts/            Shell scripts for PoE control (poe.sh, allpoe.sh)
                     allpoeoff.sh: switches the power of every port off
-                    vlan_capacity_probe.py: probes how many VLANs a switch accepts
+                    vlan_capacity_probe.py: a Python script that probes how many VLANs a switch accepts
 nginx/              nginx location config for the web UI
 tests/              the tests (pytest)
 .github/workflows/  CI: build and release the package; tests, ruff and shellcheck
