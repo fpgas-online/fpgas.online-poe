@@ -131,3 +131,35 @@ def test_a_port_with_another_job_is_no_boards_even_among_the_access_ports(write,
     spec, = load_specs(write({"switches": [{**HEAD, job: [12] if "ports" in job else 12}]}))
     assert not switches.is_access_port(spec, 12)
     assert switches.is_access_port(spec, 11) and switches.is_access_port(spec, 13)
+
+
+@pytest.mark.parametrize("change, says", [
+    ({"house_uplink_port": 47}, "port 47 is both gateway_trunk_port and house_uplink_port"),
+    ({"downstream_trunk_ports": [47]}, "port 47 is both gateway_trunk_port and downstream_trunk_ports"),
+    ({"downstream_trunk_ports": [48]}, "port 48 is both house_uplink_port and downstream_trunk_ports"),
+    ({"downstream_trunk_ports": [50, 50]}, "port 50 is named twice in downstream_trunk_ports"),
+])
+def test_one_port_given_two_jobs_is_a_fault(write, change, says):
+    # all outside the access range, where plan.desired_state does not look
+    with pytest.raises(SwitchesFileError, match=f"switch entry 1: index 1: {says}"):
+        load_specs(write({"switches": [{**HEAD, **change}]}))
+
+
+def test_the_entry_with_a_port_given_two_jobs_is_the_one_named(write):
+    with pytest.raises(SwitchesFileError, match="switch entry 2: index 2: port 52 is both gateway_trunk_port and "
+                                                "house_uplink_port"):
+        load_specs(write({"switches": [HEAD, {**TAIL, "gateway_trunk_port": 52}]}))
+
+
+def test_the_tool_refuses_a_port_given_two_jobs_before_any_contact(write, monkeypatch, capsys):
+    def no_contact(*args, **kwargs):
+        raise AssertionError("a switch was contacted")
+    monkeypatch.setattr(cli, "SyncSwitch", no_contact)
+    monkeypatch.setattr(cli, "converge", no_contact)
+    path = write({"switches": [{**HEAD, "house_uplink_port": 47}]})
+    for apply in ([], ["--apply"]):
+        monkeypatch.setattr(sys, "argv", ["fpgas-switch-setup", "--config", path, "--switch", "1",
+                                          "--community", "sekrit", *apply])
+        assert cli.main() == 1
+        err = capsys.readouterr().err
+        assert "port 47 is both gateway_trunk_port and house_uplink_port" in err and "sekrit" not in err
