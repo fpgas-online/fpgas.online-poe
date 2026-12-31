@@ -617,8 +617,9 @@ def decide_link(
         return replace(seen, hold=root.hold, hold_alarm=root.alarm)
     powered = [s.board for s in snapshots if s.delivering]
     if _mostly_failing(len(dead), seen.delivering, cfg) or _switches_failing(dead, powered, cfg, "no link"):
-        # Most powered ports without a link at once, on all switches or on one, is a switch, its firmware or the
-        # power, not the boards.
+        # Most delivering ports judged dead at once (link down, seen up within the window, no ping answer, outside
+        # the boot grace), on all switches or on one, is a switch, its firmware or the power, not the boards. A port
+        # whose link was never seen up lately, or that answers a ping, is not counted.
         for board in dead:
             states[board].consecutive_failures = 0
         return replace(seen, breaker_tripped=True)
