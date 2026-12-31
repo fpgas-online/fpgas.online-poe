@@ -67,6 +67,16 @@ def _spec(entry) -> SwitchSpec:
         management_vlan=(None if entry.get("management_vlan") is None
                          else _int(entry, "management_vlan", 1, MAX_VLAN)),
     )
+    jobs: dict[int, str] = {}
+    for job, port in [("gateway_trunk_port", spec.gateway_trunk_port),
+                      ("house_uplink_port", spec.house_uplink_port),
+                      *[("downstream_trunk_ports", p) for p in spec.downstream_trunk_ports]]:
+        # A port that is a trunk and the uplink, or two trunks, is a mistake in the file: the plan would give the
+        # uplink a trunk's tagged VLANs. A trunk inside the access range is plan.desired_state's refusal.
+        if port in jobs:
+            raise SwitchesFileError(f"index {spec.index}: port {port} is " + (
+                f"named twice in {job}" if jobs[port] == job else f"both {jobs[port]} and {job}"))
+        jobs[port] = job
     last = vlan_id(spec.index, spec.access_ports)
     if last not in OWN_RANGE:
         raise SwitchesFileError(f"index and access_ports give VLAN {last}, outside "

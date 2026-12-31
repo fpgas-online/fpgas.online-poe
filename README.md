@@ -370,7 +370,11 @@ Check mode (the default) prints each pending action and never writes to the
 switch. VLANs are created and deleted only in 2101-2348. A board (access) port
 is made an untagged member of its own VLAN and removed from every other VLAN,
 whatever its ID, tagged or untagged. A trunk or uplink port inside the
-`access_ports` range is refused before the switch is contacted.
+`access_ports` range is refused before the switch is contacted, and so is a
+file that gives one port two of the jobs `gateway_trunk_port`,
+`house_uplink_port` and `downstream_trunk_ports`, or names a port twice in
+`downstream_trunk_ports` (exit code 1; the message names the entry, the port
+and its jobs).
 
 `--apply` prints each action once it is done. Removing a board port rewrites the
 VLAN's whole port list, so after each membership write the trunk and uplink ports
