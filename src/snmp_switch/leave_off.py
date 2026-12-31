@@ -82,9 +82,10 @@ def _owed(ref):
 
 
 def owed_on(switch, port):
-    """The on that access port `port` of switch `switch` is owed ({"due", "by", "id"}: the record leave_off() returns
-    the id of), or None. Sends nothing to the switch. Refused, PoeRequestError and PoeNotABoardPort as for
-    leave_off(); PoeConfigError when the store does not answer."""
+    """The on that access port `port` of switch `switch` is owed ({"due", "by", "id", "off_at"}: the record
+    leave_off() returns the id of; off_at is None until the switch confirms the off), or None. Sends nothing to the
+    switch. Refused, PoeRequestError and PoeNotABoardPort as for leave_off(); PoeConfigError when the store does not
+    answer."""
     return _owed(_ref(switch, port))
 
 
